@@ -24171,3 +24171,43 @@ async function cabinetUploadPhotoParts(body,notice){
 # Private crews may contain up to ten people; GBU presets remain four/six.
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('[3,4,5,6].map(n=>', '[2,3,4,5,6,7,8,9,10].map(n=>').replace('[3,4,5,6].includes(teamSize())','[2,3,4,5,6,7,8,9,10].includes(teamSize())')
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('required min="0" max="6" step="1" inputmode="numeric"','required min="0" max="10" step="1" inputmode="numeric"')
+
+
+# Revenue is calculated once per confirmed order, including one car per order.
+# Payroll amounts and allocation plans remain based on the existing staff ledger.
+def _gbu_revenue_totals_html(html):
+    anchor='<h3 class="gbu-payroll-total">Начислено: ${esc(cabinetMoney(data.total))} ₽</h3>'
+    assert html.count(anchor)==1, 'GBU payroll total missing'
+    html=html.replace(anchor, '<div class="gbu-payroll-financials"><h3 class="gbu-payroll-total">Зарплата: ${esc(cabinetMoney(data.total))} ₽</h3>${gbuPayrollRevenueHtml(data)}</div>',1)
+    return html.replace('</body>',r"""<style>
+.gbu-payroll-financials{flex:1;min-width:0}
+.gbu-payroll-financials .gbu-payroll-total{margin:4px 0}
+.gbu-payroll-financial-line{margin:5px 0;font-size:clamp(16px,4.5vw,20px);font-weight:750;line-height:1.3}
+.gbu-payroll-financial-note{font-size:11px;color:var(--muted);margin:5px 0}
+.gbu-payroll-total-row:has(.gbu-payroll-financials){align-items:flex-start}
+</style><script>
+function gbuPayrollRevenue(data){
+ const rates={standard:{4:8600,6:12800},elite:{4:13200,6:19800}};
+ let ordersAmount=0,carAmount=0,unknown=0;
+ const seen=new Set();
+ for(const order of data.orders||[]){
+  const key=String(order.card_id)+'|'+order.date;
+  if(seen.has(key))continue;seen.add(key);
+  carAmount+=1000;
+  const rate=rates[order.category]?.[Number(order.team_size)];
+  if(!Number.isSafeInteger(rate)){unknown++;continue}
+  ordersAmount+=rate;
+ }
+ const accrued=ordersAmount+carAmount;
+ return {ordersAmount,carAmount,orderCount:seen.size,unknown,accrued,earnings:accrued-Number(data.total||0)};
+}
+function gbuPayrollRevenueHtml(data){
+ const value=gbuPayrollRevenue(data);
+ const money=amount=>esc(cabinetMoney(amount))+' ₽';
+ const complete=value.unknown===0;
+ return `<p class="gbu-payroll-financial-line">Начислено: ${complete?money(value.accrued):'нет ставки для '+value.unknown+' заказов'}</p><p class="gbu-payroll-financial-line">Заработок: ${complete?money(value.earnings):'—'}</p><p class="gbu-payroll-financial-note">Машины: ${value.orderCount} × 1 000 ₽ = ${money(value.carAmount)} · включены в начислено</p>`;
+}
+</script></body>""",1)
+
+
+INLINE_INDEX_HTML = _gbu_revenue_totals_html(INLINE_INDEX_HTML)
