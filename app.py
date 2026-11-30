@@ -24219,3 +24219,39 @@ const dispatchIndividualRequests=new Map();
 
 
 INLINE_INDEX_HTML = _dispatch_individual_send_html(INLINE_INDEX_HTML)
+
+
+# Owner's revenue and income share the confirmed orders of the selected period.
+def _gbu_income_totals_html(html):
+    anchor='<h3 class="gbu-payroll-total">Начислено: ${esc(cabinetMoney(data.total))} ₽</h3>'
+    assert html.count(anchor)==1, 'GBU payroll total missing'
+    html=html.replace(anchor, '<div class="gbu-financial-totals"><h3 class="gbu-payroll-total">Зарплата: ${esc(cabinetMoney(data.total))} ₽</h3>${gbuIncomeTotalsHtml(data)}</div>',1)
+    return html.replace('</body>',r'''<style>
+.gbu-financial-totals{flex:1;min-width:0}
+.gbu-financial-totals .gbu-payroll-total{margin:4px 0}
+.gbu-financial-line{margin:6px 0;font-size:clamp(16px,4.5vw,20px);font-weight:750;line-height:1.3}
+.gbu-financial-note{font-size:11px;color:var(--muted);margin:5px 0}
+.gbu-payroll-total-row:has(.gbu-financial-totals){align-items:flex-start}
+</style><script>
+function gbuIncomeTotals(data){
+ const rates={standard:{4:8600,6:12800},elite:{4:13200,6:19800}};
+ const seen=new Set();let orderAmount=0,carAmount=0,unknown=0;
+ for(const order of data.orders||[]){
+  const key=String(order.card_id)+'|'+order.date;
+  if(seen.has(key))continue;seen.add(key);
+  carAmount+=1000;
+  const rate=rates[order.category]?.[Number(order.team_size)];
+  if(!Number.isSafeInteger(rate)){unknown++;continue}
+  orderAmount+=rate;
+ }
+ const revenue=orderAmount+carAmount;
+ return {revenue,income:revenue-Number(data.total||0),carAmount,unknown,count:seen.size};
+}
+function gbuIncomeTotalsHtml(data){
+ const result=gbuIncomeTotals(data),money=n=>esc(cabinetMoney(n))+' ₽';
+ return `<p class="gbu-financial-line">Приход: ${result.unknown?'не указаны ставки для '+result.unknown+' заказов':money(result.revenue)}</p><p class="gbu-financial-line">Доход: ${result.unknown?'—':money(result.income)}</p><p class="gbu-financial-note">В приходе учтены машины: ${result.count} × 1 000 ₽ = ${money(result.carAmount)}</p>`;
+}
+</script></body>''',1)
+
+
+INLINE_INDEX_HTML = _gbu_income_totals_html(INLINE_INDEX_HTML)
