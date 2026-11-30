@@ -24173,41 +24173,49 @@ INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('[3,4,5,6].map(n=>', '[2,3,4,5,6,7
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('required min="0" max="6" step="1" inputmode="numeric"','required min="0" max="10" step="1" inputmode="numeric"')
 
 
-# Revenue is calculated once per confirmed order, including one car per order.
-# Payroll amounts and allocation plans remain based on the existing staff ledger.
-def _gbu_revenue_totals_html(html):
-    anchor='<h3 class="gbu-payroll-total">Начислено: ${esc(cabinetMoney(data.total))} ₽</h3>'
-    assert html.count(anchor)==1, 'GBU payroll total missing'
-    html=html.replace(anchor, '<div class="gbu-payroll-financials"><h3 class="gbu-payroll-total">Зарплата: ${esc(cabinetMoney(data.total))} ₽</h3>${gbuPayrollRevenueHtml(data)}</div>',1)
-    return html.replace('</body>',r"""<style>
-.gbu-payroll-financials{flex:1;min-width:0}
-.gbu-payroll-financials .gbu-payroll-total{margin:4px 0}
-.gbu-payroll-financial-line{margin:5px 0;font-size:clamp(16px,4.5vw,20px);font-weight:750;line-height:1.3}
-.gbu-payroll-financial-note{font-size:11px;color:var(--muted);margin:5px 0}
-.gbu-payroll-total-row:has(.gbu-payroll-financials){align-items:flex-start}
-</style><script>
-function gbuPayrollRevenue(data){
- const rates={standard:{4:8600,6:12800},elite:{4:13200,6:19800}};
- let ordersAmount=0,carAmount=0,unknown=0;
- const seen=new Set();
- for(const order of data.orders||[]){
-  const key=String(order.card_id)+'|'+order.date;
-  if(seen.has(key))continue;seen.add(key);
-  carAmount+=1000;
-  const rate=rates[order.category]?.[Number(order.team_size)];
-  if(!Number.isSafeInteger(rate)){unknown++;continue}
-  ordersAmount+=rate;
- }
- const accrued=ordersAmount+carAmount;
- return {ordersAmount,carAmount,orderCount:seen.size,unknown,accrued,earnings:accrued-Number(data.total||0)};
-}
-function gbuPayrollRevenueHtml(data){
- const value=gbuPayrollRevenue(data);
- const money=amount=>esc(cabinetMoney(amount))+' ₽';
- const complete=value.unknown===0;
- return `<p class="gbu-payroll-financial-line">Начислено: ${complete?money(value.accrued):'нет ставки для '+value.unknown+' заказов'}</p><p class="gbu-payroll-financial-line">Заработок: ${complete?money(value.earnings):'—'}</p><p class="gbu-payroll-financial-note">Машины: ${value.orderCount} × 1 000 ₽ = ${money(value.carAmount)} · включены в начислено</p>`;
-}
-</script></body>""",1)
+# A complete individual order may be sent while other daily crews are unfinished.
+def _dispatch_individual_send_html(html):
+    old='return `<p class="dispatch-send-result" data-plan-send-result="${o.id}" role="status">${label}</p>`;'
+    assert html.count(old)==1
+    new='''const canSend=o.composition_complete&&!o.is_draft&&o.brigadier?.tg_id;
+ const needsSend=!['confirmed','sent'].includes(status);
+ return `<p class="dispatch-send-result" data-plan-send-result="${o.id}" role="status">${label}</p>${canSend&&needsSend?`<button type="button" class="secondary" data-plan-send-single="${o.id}">${status==='unknown'?'Повторить отправку заказа':'Отправить заказ бригадиру'}</button>`:''}`;'''
+    html=html.replace(old,new,1)
+    anchor=" qsa('[data-plan-receipts]',root).forEach(button=>button.onclick=()=>openDispatchReceipts(button.dataset.planReceipts));"
+    assert html.count(anchor)==1
+    html=html.replace(anchor,anchor+r'''
+ qsa('[data-plan-send-single]',root).forEach(button=>button.onclick=async event=>{
+  event.preventDefault();event.stopPropagation();
+  const order=data.items.find(o=>o.id===Number(button.dataset.planSendSingle));
+  if(!order||button.disabled)return;
+  const identity=day+':'+order.id+':'+order.revision;
+  const uncertain=order.receipt?.status==='unknown';
+  if(uncertain&&!dispatchIndividualRequests.has(identity)&&!window.confirm('Проверьте переписку с бригадиром: актуальный заказ точно не пришёл? Отправить его повторно?'))return;
+  const requestKey=dispatchIndividualRequests.get(identity)||crypto.randomUUID();
+  dispatchIndividualRequests.set(identity,requestKey);
+  button.disabled=true;
+  const status=qs('[data-plan-send-result="'+order.id+'"]',root);
+  if(status)status.textContent='Отправляем этот заказ бригадиру…';
+  try{
+   const result=await api('/api/dispatch-board/orders/'+order.id+'/send',{method:'POST',body:JSON.stringify({revision:order.revision,request_key:requestKey})});
+   if(result.failed?.length){
+    order.receipt={...order.receipt,status:'unknown'};button.textContent='Повторить отправку заказа';
+    if(status)status.textContent=result.failed.join('\n');
+    // A new explicit click may retry after checking the chat; lost HTTP responses
+    // retain the same request identity so a network retry cannot duplicate sends.
+    dispatchIndividualRequests.delete(identity);
+   }else{
+    dispatchIndividualRequests.delete(identity);await loadDispatchBoard();
+   }
+  }catch(error){if(status)status.textContent=error.message}
+  finally{if(button.isConnected)button.disabled=false}
+ });
+''',1)
+    return html.replace('</body>',r'''<script>
+const dispatchIndividualRequests=new Map();
+</script><style>
+#dispatchActionsView [data-plan-send-single]{width:100%;margin-top:6px;padding:8px;font-size:12px;white-space:normal}
+</style></body>''',1)
 
 
-INLINE_INDEX_HTML = _gbu_revenue_totals_html(INLINE_INDEX_HTML)
+INLINE_INDEX_HTML = _dispatch_individual_send_html(INLINE_INDEX_HTML)
