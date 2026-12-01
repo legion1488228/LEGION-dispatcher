@@ -24569,3 +24569,95 @@ window.addEventListener('pageshow',keepTelegramScrollInsideApp);'''
     return html.replace('</head>','<style id="telegram-scroll-containment">html,body{overscroll-behavior-y:none}</style></head>',1)
 
 INLINE_INDEX_HTML = _telegram_scroll_gesture_html(INLINE_INDEX_HTML)
+
+
+# Append CMU in storage; legacy GBU/cash numeric cell keys never move.
+def cmu_earnings_month(db, month):
+    start=date.fromisoformat(month+'-01')
+    end=start.replace(year=start.year+1,month=1) if start.month==12 else start.replace(month=start.month+1)
+    records={r.report_key:json.loads(r.payload) for r in db.scalars(select(CmuPayrollRoster).where(
+        CmuPayrollRoster.work_date>=start,CmuPayrollRoster.work_date<end))}
+    items=[]
+    for order in db.scalars(select(Order).where(Order.source=='cmu',Order.work_date>=start,Order.work_date<end,
+            Order.status.notin_(('cancelled','draft'))).order_by(Order.work_date,Order.id)):
+        price=CMU_CLIENT_RATES.get(order.category,{}).get(order.team_size)
+        if price is None:continue
+        card=dispatch_match_card(db,order)
+        saved=records.get(f'card:{card.chat_id}:{card.message_id}') if card else None
+        salary=(sum(int(p['amount']) for p in saved['crew'])+int(saved.get('external_member_count') or 0)*cmu_staff_pay(saved['category'],False)
+            if saved else cmu_staff_pay(order.category,True)+(order.team_size-1)*cmu_staff_pay(order.category,False))
+        items.append({'id':order.id,'date':order.work_date.isoformat(),'surname':order.deceased_name,
+            'category':order.category,'team_size':order.team_size,'revenue':price*100,'salary':salary*100,
+            'amount':(price-salary)*100,'confirmed':bool(saved)})
+    return items
+
+_personal_table_result_before_cmu = _personal_table_result
+
+def _personal_table_result(row, kind: str, month: str, db=None) -> dict:
+    data=_personal_table_result_before_cmu(row,kind,month,db)
+    if kind!='earnings':return data
+    columns=data['columns']
+    if 'ЦМУ' not in columns:columns.append('ЦМУ')
+    index=columns.index('ЦМУ');data['cmu_column']=index
+    data['automatic_columns']=list(dict.fromkeys([*data['automatic_columns'],index]))
+    for day in range(1,data['days']+1):data['cells'].pop(f'{day}:{index}',None)
+    if db is not None:
+        for item in cmu_earnings_month(db,month):
+            key=f"{int(item['date'][8:10])}:{index}"
+            data['cells'][key]=data['cells'].get(key,0)+item['amount']
+    def sums(first,last):
+        return [sum(data['cells'].get(f'{day}:{col}',0) for day in range(first,last+1)) for col in range(len(columns))]
+    data.update(first=sums(1,15),second=sums(16,data['days']),total=sums(1,data['days']),
+        net_after_vlad=_earnings_after_vlad(data,data['days'],month,db))
+    return data
+
+@app.get('/api/personal-cmu-day/{work_date}')
+def personal_cmu_day(work_date:date,db:Session=Depends(get_db),user:TelegramUser=Depends(require_admin)):
+    _require_owner(db,user)
+    items=[x for x in cmu_earnings_month(db,work_date.strftime('%Y-%m')) if x['date']==work_date.isoformat()]
+    return {'date':str(work_date),'items':items,'total':sum(x['amount'] for x in items)}
+
+def _cmu_earnings_column_html(html):
+    start=html.index('async function openPersonalTables(')
+    end=html.index('\n</script>',start)
+    part=html[start:end]
+    anchor='  const totalRow=(title,values,net)=>'
+    assert anchor in part
+    part=part.replace(anchor,"""  const columnOrder=data.columns.map((_,index)=>index);
+  if(kind==='earnings'&&Number.isInteger(data.cmu_column)){
+   columnOrder.splice(columnOrder.indexOf(data.cmu_column),1);columnOrder.splice(2,0,data.cmu_column);
+  }
+"""+anchor,1)
+    part=part.replace('values.map(v=>`<td>', 'columnOrder.map(col=>values[col]).map(v=>`<td>')
+    part=part.replace('values.map((v,col)=>', 'columnOrder.map(col=>[values[col],col]).map(([v,col])=>')
+    part=part.replace('data.columns.map((name,col)=>', 'columnOrder.map(col=>[data.columns[col],col]).map(([name,col])=>')
+    part=part.replace("kind==='earnings'&&col===0?'title=\"Открыть кассу за день\"'", "kind==='earnings'&&(col===0||col===data.cmu_column)?'title=\"Открыть расчёт за день\"'")
+    part=part.replace("   if(kind==='earnings'&&column===1){openGbuEarningsDay", "   if(kind==='earnings'&&column===data.cmu_column){openCmuEarningsDay(`${month}-${String(day).padStart(2,'0')}`,{month,kind,left:grid.scrollLeft,top:grid.scrollTop,modalTop:qs('#modal').scrollTop});return}\n   if(kind==='earnings'&&column===1){openGbuEarningsDay",1)
+    part=part.replace('<table class="personal-table"><thead>', '<table class="personal-table${kind===\'earnings\'?\' cmu-earnings-table\':\'\'}"><thead>',1)
+    html=html[:start]+part+html[end:]
+    extra=r"""
+<style id="cmu-earnings-table-style">
+#personalGrid table.cmu-earnings-table{table-layout:fixed!important;width:100%!important;max-width:100%!important;min-width:0!important;font-size:clamp(8px,2.5vw,12px)}
+#personalGrid .cmu-earnings-table th,#personalGrid .cmu-earnings-table td{box-sizing:border-box;min-width:0;padding-left:1px!important;padding-right:1px!important;white-space:nowrap;font-size:inherit}
+#personalGrid .cmu-earnings-table thead th{white-space:normal;font-size:clamp(8px,2.35vw,11px)}
+#personalGrid .cmu-earnings-table tr>:nth-child(1){width:7%}
+#personalGrid .cmu-earnings-table tr>:nth-child(2){width:13%}
+#personalGrid .cmu-earnings-table tr>:nth-child(3),#personalGrid .cmu-earnings-table tr>:nth-child(4),#personalGrid .cmu-earnings-table tr>:nth-child(5){width:12%}
+#personalGrid .cmu-earnings-table tr>:nth-child(6){width:14%}
+#personalGrid .cmu-earnings-table tr>:nth-child(7),#personalGrid .cmu-earnings-table tr>:nth-child(8){width:15%}
+#personalGrid .cmu-earnings-table .personal-column{width:100%!important;max-width:100%!important;min-width:0;padding:2px 0!important;font-size:inherit}
+#personalGrid .cmu-earnings-table .personal-cell{width:100%;min-width:0;padding:2px 0!important;font-size:inherit;white-space:nowrap;letter-spacing:-.25px}
+#personalGrid .cmu-earnings-table .personal-total td{font-size:clamp(7.5px,2.35vw,11px);letter-spacing:-.3px}
+</style><script>
+async function openCmuEarningsDay(day,resume){
+ showModal('ЦМУ · '+fmtDate(day),'<button type="button" class="secondary" id="cmuEarningsBack">← К заработку</button><div id="cmuEarningsDay">Загрузка…</div>');
+ const body=qs('#cmuEarningsDay');qs('#cmuEarningsBack').onclick=()=>openPersonalTables(resume);
+ try{const data=await api('/api/personal-cmu-day/'+day);if(qs('#cmuEarningsDay')!==body)return;
+ const money=value=>cabinetMoney(value/100);
+ body.innerHTML=`<p>Доход ЦМУ: <b>${money(data.total)} ₽</b></p><p class="muted">Приход минус зарплата. Машина не начисляется. Надбавка Владу вычитается отдельно в общей таблице.</p>${data.items.map(o=>`<section class="group-block"><b>${esc(o.surname)} · ${esc({standard:'Стандарт',vip:'ВИП',elite:'Элит'}[o.category])} · ${o.team_size} чел.</b><p>Приход: ${money(o.revenue)} ₽</p><p>${o.confirmed?'Зарплата':'Расчётная зарплата до подтверждения состава'}: ${money(o.salary)} ₽</p><p><b>Доход: ${money(o.amount)} ₽</b></p></section>`).join('')||'<p>Заказов ЦМУ за этот день нет.</p>'}`;
+ }catch(error){if(qs('#cmuEarningsDay')===body)body.textContent=error.message}
+}
+</script>"""
+    return html.replace('</body>',extra+'</body>',1)
+
+INLINE_INDEX_HTML = _cmu_earnings_column_html(INLINE_INDEX_HTML)
