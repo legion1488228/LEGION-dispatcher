@@ -14393,7 +14393,7 @@ def dispatch_slot_layout(db, day, rows):
         saved=json.loads(state.payload) if state else {}
         # Older states hid specific slot numbers; retain the number of visible
         # cards, then label the survivors consecutively from one.
-        old_limit=max(1 if source=='cmu' else 5,int(saved.get('limit',1 if source=='cmu' else 5))) if 'compact_limit' not in saved else int(saved['compact_limit'])
+        old_limit=max(5,int(saved.get('limit',5))) if 'compact_limit' not in saved else int(saved['compact_limit'])
         total=max(len(active),old_limit-len(set(saved.get('removed',[]))))
         empty[source]=list(range(len(active)+1,total+1))
     return mapping,empty
@@ -24520,3 +24520,30 @@ function installDispatchHorizontalColumns(root,day){
     return html.replace('</body>', extra+'</body>', 1)
 
 INLINE_INDEX_HTML = _dispatch_horizontal_columns_html(INLINE_INDEX_HTML)
+
+def _dispatch_compact_single_send_html(html):
+    start=html.index('function dispatchSingleSendStatusHtml(o){')
+    end=html.index('\n}',start)+2
+    html=html[:start]+r'''function dispatchSingleSendStatusHtml(o){
+ const status=o.receipt?.status||'not_sent';
+ const pendingChange=o.receipt?.confirmation_kind==='change'&&status!=='confirmed';
+ const label=pendingChange?'Ожидает подтверждения изменений':dispatchReceivedOnce(o)?'Получен ✓':status==='sent'?'Отправлен · ожидает подтверждения':status==='unknown'?'Доставка не подтверждена':status==='changed'?'Изменён · требуется отправка':'';
+ return `<p class="dispatch-send-result" data-plan-send-result="${o.id}" role="status">${label}</p>`;
+}
+function dispatchSingleSendButtonHtml(o){
+ if(!o.composition_complete||o.is_draft||!o.brigadier?.tg_id)return '';
+ const title=o.receipt?.status==='unknown'?'Проверить и повторить отправку заказа':'Отправить этот заказ бригадиру';
+ return `<button type="button" class="dispatch-send-corner" data-plan-send-single="${o.id}" aria-label="${title}" title="${title}">🛫</button>`;
+}'''+html[end:]
+    # Put the compact action with the existing trash and pairing actions.
+    html=html.replace('${dispatchDeleteButton(o)}<button type="button" class="dispatch-pair-corner',
+        '${dispatchDeleteButton(o)}${dispatchSingleSendButtonHtml(o)}<button type="button" class="dispatch-pair-corner',1)
+    html=html.replace("button.textContent='Повторить отправку заказа';", "button.textContent='🛫';button.title='Повторить отправку заказа';")
+    css=r'''<style id="dispatch-compact-single-send-style">
+#dispatchActionsView .dispatch-mini .dispatch-send-corner[data-plan-send-single]{position:absolute;right:5px;top:83px;z-index:2;display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:34px;max-width:34px;min-width:34px;height:34px;min-height:34px;margin:0;padding:0;border:1px solid var(--gold);border-radius:8px;background:var(--panel);color:var(--gold);font-size:19px;line-height:1;white-space:nowrap;touch-action:manipulation}
+#dispatchActionsView .dispatch-send-corner:disabled{opacity:.45}
+#dispatchActionsView .dispatch-detailed .dispatch-card-phone,#dispatchActionsView .dispatch-detailed .dispatch-card-meta{padding-right:40px;box-sizing:border-box}
+</style>'''
+    return html.replace('</body>',css+'</body>',1)
+
+INLINE_INDEX_HTML = _dispatch_compact_single_send_html(INLINE_INDEX_HTML)
