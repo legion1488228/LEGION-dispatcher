@@ -24547,3 +24547,25 @@ function dispatchSingleSendButtonHtml(o){
     return html.replace('</body>',css+'</body>',1)
 
 INLINE_INDEX_HTML = _dispatch_compact_single_send_html(INLINE_INDEX_HTML)
+
+def _telegram_scroll_gesture_html(html):
+    old='if (tg) { tg.ready(); tg.expand(); }'
+    new=r'''function keepTelegramScrollInsideApp(){
+ if(!tg||typeof tg.disableVerticalSwipes!=='function')return;
+ try{
+  if(typeof tg.isVersionAtLeast==='function'&&!tg.isVersionAtLeast('7.7'))return;
+  tg.disableVerticalSwipes();
+ }catch(error){/* Older Telegram clients must still open the application. */}
+}
+if (tg) {
+ keepTelegramScrollInsideApp();
+ tg.ready();tg.expand();
+ if(typeof tg.onEvent==='function')tg.onEvent('activated',keepTelegramScrollInsideApp);
+}
+window.addEventListener('pageshow',keepTelegramScrollInsideApp);'''
+    if old not in html:
+        raise RuntimeError('Telegram initialization anchor not found')
+    html=html.replace(old,new,1)
+    return html.replace('</head>','<style id="telegram-scroll-containment">html,body{overscroll-behavior-y:none}</style></head>',1)
+
+INLINE_INDEX_HTML = _telegram_scroll_gesture_html(INLINE_INDEX_HTML)
