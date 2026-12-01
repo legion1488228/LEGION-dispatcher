@@ -24661,3 +24661,26 @@ async function openCmuEarningsDay(day,resume){
     return html.replace('</body>',extra+'</body>',1)
 
 INLINE_INDEX_HTML = _cmu_earnings_column_html(INLINE_INDEX_HTML)
+
+def _four_control_counters_html(html):
+    import re
+    pattern=r'<button type="button" data-brigade-stage="photo" data-brigade-photo-source="cmu"[\s\S]*?</button>'
+    replacement=r'''<button type="button" data-brigade-stage="photo" data-brigade-photo-source="cmu" class="bc-gbu-photo-split" aria-label="Фото ЦМУ: первое ${data.totals.cmu?.first_photos||0} из ${data.totals.cmu?.orders||0}, второе ${data.totals.cmu?.second_photos||0} из ${data.totals.cmu?.orders||0}" aria-pressed="${stage==='photo'&&source==='cmu'}"><span class="bc-gbu-photo-title">ЦМУ</span><span class="bc-gbu-photo-stats"><span><b>${data.totals.cmu?.first_photos||0}/${data.totals.cmu?.orders||0}</b><small>1 фото</small></span><span><b>${data.totals.cmu?.second_photos||0}/${data.totals.cmu?.orders||0}</b><small>2 фото</small></span></span></button>'''
+    html,count=re.subn(pattern,lambda _:replacement,html,count=1)
+    if count!=1:raise RuntimeError('CMU photo counter not found')
+    html=html.replace('aria-pressed="${stage===\'photo\'&&[\'gbu\',\'cmu\'].includes(source)}"',
+        'aria-pressed="${stage===\'photo\'&&source===\'gbu\'}"',1)
+    css=r'''<style id="four-control-counters-style">
+#ownerBrigadeControlContent .bc-counters,#ownerBrigadeControlContent .bc-sources{grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-flow:row}
+#ownerBrigadeControlContent .bc-counters>button{min-width:0;min-height:54px!important;padding:4px 2px}
+#ownerBrigadeControlContent .bc-counters>button>b{font-size:clamp(15px,4.4vw,20px);line-height:1.1;white-space:nowrap}
+#ownerBrigadeControlContent .bc-counters>button>span:not(.bc-gbu-photo-title):not(.bc-gbu-photo-stats){font-size:clamp(8px,2.4vw,10px);white-space:nowrap}
+#ownerBrigadeControlContent .bc-counters .bc-gbu-photo-split{padding:3px 2px;gap:2px}
+#ownerBrigadeControlContent .bc-counters .bc-gbu-photo-stats{gap:2px}
+#ownerBrigadeControlContent .bc-counters .bc-gbu-photo-stats b{font-size:clamp(10px,3.2vw,14px);line-height:1.15}
+#ownerBrigadeControlContent .bc-sources>button{padding:5px 1px;font-size:clamp(8px,2.6vw,11px);white-space:nowrap}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=cmu]{color:var(--gold)}
+</style>'''
+    return html.replace('</body>',css+'</body>',1)
+
+INLINE_INDEX_HTML = _four_control_counters_html(INLINE_INDEX_HTML)
