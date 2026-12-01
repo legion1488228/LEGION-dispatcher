@@ -8358,7 +8358,7 @@ def cabinet_command_claim(db: Session = Depends(get_db)):
     if not row:
         return {'job': None}
     payload=json.loads(row.payload)
-    internal_repair = (payload.get('action') == 'dispatcher_surname_edit'
+    internal_repair = (payload.get('action') in ('dispatcher_surname_edit','dispatcher_source_transfer')
         and dispatch_surname_edit_job_current(db, payload))
     if not internal_repair and not _can_use_owner_cabinet(db, row.tg_id):
         row.status='error'; row.payload='{}'; row.result=json.dumps({'error':'Доступ к кабинету отозван'})
@@ -24684,3 +24684,170 @@ def _four_control_counters_html(html):
     return html.replace('</body>',css+'</body>',1)
 
 INLINE_INDEX_HTML = _four_control_counters_html(INLINE_INDEX_HTML)
+
+def _remove_cmu_payroll_from_orders_html(html):
+    old='<div class="dispatch-tools"><button type="button" data-cmu-payroll>Зарплата ЦМУ</button>'
+    if html.count(old)!=1:
+        raise RuntimeError('CMU payroll toolbar button not found uniquely')
+    return html.replace(old,'<div class="dispatch-tools">',1)
+
+INLINE_INDEX_HTML = _remove_cmu_payroll_from_orders_html(INLINE_INDEX_HTML)
+
+
+class DispatchMoveCmuInput(BaseModel):
+    revision: StrictStr
+    request_id: StrictStr = Field(pattern=r'^[a-zA-Z0-9_-]{16,64}$')
+
+
+def dispatch_transfer_photo_guard(db,order,card):
+    plan=db.get(DispatchPlan,order.id)
+    if plan and plan.approved_card_id:raise HTTPException(409,'Состав уже начислен. Перенос после расчёта недоступен')
+    if card:
+        key=f'card:{card.chat_id}:{card.message_id}'
+        if (effective_order_photo(db,card)['first_received'] or
+            db.scalar(select(OrderReportMedia.report_key).where(OrderReportMedia.report_key==key).limit(1)) or
+            db.get(GbuPayrollRoster,key) or db.get(CmuPayrollRoster,key)):
+            raise HTTPException(409,'Фото или начисления уже есть. Перенос остановлен, чтобы сохранить учёт')
+        if db.get(NumberReassignment,card.id) and db.get(NumberReassignment,card.id).status=='pending':
+            raise HTTPException(409,'Сначала завершите замену бригадира')
+
+
+def dispatch_apply_cmu_source(db,order,card,request_id):
+    dispatch_transfer_photo_guard(db,order,card)
+    category_key=f'{order.category}:{order.team_size}'
+    for source,delta in (('gbu',-1),('cmu',1)):
+        row=db.get(DispatchCategoryCounts,(order.work_date,source))
+        if row:
+            values=json.loads(row.payload)
+            if delta<0 and int(values.get(category_key,0))<=0:
+                raise HTTPException(409,'Ручная сверка количества заказов не совпадает. Сначала уточните сверку')
+            values[category_key]=int(values.get(category_key,0))+delta
+            row.payload=json.dumps(values,ensure_ascii=False);row.version+=1
+    manual=db.get(DispatchDayCounts,order.work_date)
+    if manual and manual.gbu_count is not None:manual.gbu_count=max(0,manual.gbu_count-1)
+    order.source='cmu';order.organization='ЦМУ'
+    plan=db.get(DispatchPlan,order.id)
+    meta=json.loads(plan.payload) if plan else {}
+    if not plan:
+        plan=DispatchPlan(order_id=order.id,request_key=secrets.token_hex(16),payload='{}');db.add(plan)
+    meta['source_transfer_request']=request_id
+    if card:
+        card.source='cmu';meta['number_card_id']=card.id
+    plan.payload=json.dumps(meta,ensure_ascii=False)
+
+
+@app.post('/api/dispatch-board/orders/{order_id}/move-to-cmu')
+def dispatch_move_to_cmu(order_id:int,change:DispatchMoveCmuInput,
+        db:Session=Depends(get_db),user:TelegramUser=Depends(require_app_user)):
+    _require_owner(db,user)
+    existing=db.get(CabinetCommand,change.request_id)
+    if existing:
+        intent=json.loads(existing.payload)
+        if (intent.get('action')!='dispatcher_source_transfer' or intent.get('transfer',{}).get('order_id')!=order_id
+                or intent['transfer'].get('actor_tg_id')!=user.id):raise HTTPException(409,'Запрос уже использован')
+        result=json.loads(existing.result)
+        if existing.status=='error' and not result.get('delivery_unknown') and dispatch_surname_edit_job_current(db,intent):
+            existing.status='queued';existing.result='{}';existing.lease_until=None;db.commit();result={}
+        return {'id':existing.id,'status':existing.status,**result}
+    order=db.get(Order,order_id)
+    already=db.get(DispatchPlan,order_id) if order else None
+    if order and order.source=='cmu' and already and json.loads(already.payload).get('source_transfer_request')==change.request_id:
+        return {'id':change.request_id,'status':'done','message':'Заказ уже перенесён в ЦМУ'}
+    if not order or order.source!='gbu' or order.status in ('cancelled','draft'):
+        raise HTTPException(409,'Выберите действующий заказ ГБУ')
+    if order.work_date<datetime.now(MOSCOW).date():raise HTTPException(409,'Перенос доступен до начала фотоотчёта текущих и будущих заказов')
+    dispatch_day_lock(db,order.work_date);dispatch_editable(db,order,change.revision)
+    dispatch_validate_category('cmu',order.category,order.team_size)
+    card=dispatch_match_card(db,order);dispatch_transfer_photo_guard(db,order,card)
+    if not card:
+        if any(json.loads(j.payload).get('dispatch_activation',{}).get('order_id')==order.id for j in db.scalars(
+                select(CabinetCommand).where(CabinetCommand.status.in_(('queued','running'))))):
+            raise HTTPException(409,'Дождитесь оформления номера у бригадира')
+        dispatch_apply_cmu_source(db,order,None,change.request_id);db.commit()
+        return {'id':change.request_id,'status':'done','message':'Заказ перенесён в ЦМУ'}
+    key=f'card:{card.chat_id}:{card.message_id}'
+    if any((v:=json.loads(j.payload)).get('report_key',v.get('replace_report_key'))==key for j in db.scalars(
+            select(CabinetCommand).where(CabinetCommand.tg_id==card.tg_id,CabinetCommand.status.in_(('queued','running'))))):
+        raise HTTPException(409,'По этому заказу выполняется действие. Дождитесь завершения')
+    payload={'action':'dispatcher_source_transfer','tg_id':card.tg_id,'report_key':key,
+        'transfer':{'order_id':order.id,'card_id':card.id,'actor_tg_id':user.id,'revision':change.revision},
+        'values':{'source':'cmu','surname':card.surname,'work_date':str(order.work_date)}}
+    db.add(CabinetCommand(id=change.request_id,tg_id=card.tg_id,payload=json.dumps(payload,ensure_ascii=False),fingerprint=dispatch_hash(payload)))
+    db.commit();return {'id':change.request_id,'status':'queued'}
+
+
+_transfer_previous_job_current=dispatch_surname_edit_job_current
+
+def dispatch_surname_edit_job_current(db,payload):
+    if payload.get('action')!='dispatcher_source_transfer':return _transfer_previous_job_current(db,payload)
+    transfer=payload.get('transfer') or {};card=db.get(NumberCardEvent,transfer.get('card_id'));order=db.get(Order,transfer.get('order_id'))
+    return bool(card and order and _is_owner(db,transfer.get('actor_tg_id'))
+        and card.tg_id==payload.get('tg_id') and order.work_date==card.work_date
+        and order.source in ('gbu','cmu') and card.source==order.source
+        and payload.get('report_key')==f'card:{card.chat_id}:{card.message_id}'
+        and payload.get('values',{}).get('source')=='cmu'
+        and db.get(NumberCardDeletion,card.id) is None and order.status not in ('cancelled','draft'))
+
+
+@app.post('/api/bot/dispatch-board/source-transfer/{request_id}/commit',dependencies=[Depends(_bot_key)])
+def dispatch_source_transfer_commit(request_id:str,db:Session=Depends(get_db)):
+    job=db.get(CabinetCommand,request_id)
+    if not job or job.status!='running':raise HTTPException(409,'Действие не выполняется')
+    intent=json.loads(job.payload)
+    if intent.get('action')!='dispatcher_source_transfer' or not dispatch_surname_edit_job_current(db,intent):
+        raise HTTPException(409,'Заказ уже изменён. Перенос отменён')
+    transfer=intent['transfer'];order=db.get(Order,transfer['order_id']);card=db.get(NumberCardEvent,transfer['card_id'])
+    dispatch_day_lock(db,order.work_date)
+    plan=db.get(DispatchPlan,order.id)
+    if order.source=='cmu':
+        if not plan or json.loads(plan.payload).get('source_transfer_request')!=request_id:raise HTTPException(409,'Другой запрос уже изменил тип заказа')
+        return {'ok':True,'already_applied':True}
+    dispatch_editable(db,order,transfer['revision'])
+    dispatch_apply_cmu_source(db,order,card,request_id)
+    db.commit();return {'ok':True}
+
+
+@app.get('/api/dispatch-board/source-transfers/{request_id}')
+def dispatch_source_transfer_status(request_id:str,db:Session=Depends(get_db),user:TelegramUser=Depends(require_app_user)):
+    _require_owner(db,user)
+    job=db.get(CabinetCommand,request_id)
+    if not job:raise HTTPException(404,'Перенос не найден')
+    intent=json.loads(job.payload)
+    if intent.get('action')!='dispatcher_source_transfer' or intent.get('transfer',{}).get('actor_tg_id')!=user.id:
+        raise HTTPException(404,'Перенос не найден')
+    return {'id':job.id,'status':job.status,**json.loads(job.result)}
+
+
+def _cmu_source_transfer_html(html):
+    extra=r"""<script>
+const editorBeforeCmuTransfer=openDispatchEditor;
+openDispatchEditor=async function(order,...args){
+ await editorBeforeCmuTransfer(order,...args);
+ const form=qs('#dispatchEditor');
+ if(!form||!order||order.source!=='gbu'||order.approved||order.is_draft||state.bootstrap?.is_owner!==true)return;
+ const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent='Перенести в ЦМУ';button.style.gridColumn='1/-1';
+ const status=document.createElement('p');status.setAttribute('role','status');status.style.gridColumn='1/-1';form.append(button,status);
+ let requestId=null,active=false;
+ button.onclick=async()=>{
+  if(active)return;
+  if(!requestId&&!window.confirm('Перенести «'+order.deceased_name+'» из ГБУ в ЦМУ? Состав сохранится; фото и расчёт будут относиться к ЦМУ.'))return;
+  active=true;button.disabled=true;
+  try{
+   requestId??=dispatchToken();status.textContent='Проверяем группу ЦМУ и переносим заказ…';
+   let result=await api('/api/dispatch-board/orders/'+order.id+'/move-to-cmu',{method:'POST',body:JSON.stringify({revision:order.revision,request_id:requestId})});
+   for(let attempt=0;attempt<30;attempt++){
+    if(!form.isConnected)return;
+    if(result.status==='done'){closeModal();await loadDispatchBoard();toast('Заказ перенесён в ЦМУ. Фото и расчёт — ЦМУ');return}
+    if(result.status==='error')throw Error(result.error||'Бот не завершил перенос. Проверьте подключение группы ЦМУ');
+    await new Promise(resolve=>setTimeout(resolve,1000));
+    result=await api('/api/dispatch-board/source-transfers/'+requestId);
+   }
+   status.textContent='Перенос в очереди. Нажмите ещё раз, чтобы проверить результат.';button.textContent='Проверить перенос';
+  }catch(error){status.textContent=error.message;button.textContent='Проверить перенос'}
+  finally{active=false;if(button.isConnected)button.disabled=false}
+ };
+};
+</script>"""
+    return html.replace('</body>',extra+'</body>',1)
+
+INLINE_INDEX_HTML = _cmu_source_transfer_html(INLINE_INDEX_HTML)
