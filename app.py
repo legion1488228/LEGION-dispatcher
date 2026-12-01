@@ -24466,3 +24466,57 @@ def _cmu_source_select_html(html):
     return html
 
 INLINE_INDEX_HTML = _cmu_source_select_html(INLINE_INDEX_HTML)
+
+# Keep the former two-column card width; the third source is reached horizontally.
+def _dispatch_horizontal_columns_html(html):
+    import re
+    html = re.sub(r'<style id="cmu-orders-style">[\s\S]*?</style>', '''<style id="cmu-orders-style">
+.dispatch-number-columns{grid-template-columns:repeat(3,minmax(0,1fr))!important}
+.cmu-payroll-totals{display:grid;gap:6px;padding:12px;border:1px solid var(--gold);border-radius:12px;margin:12px 0}
+</style>''', html, count=1)
+    html = html.replace(' dispatchRestoreScroll(root,scrollSnapshot);',
+        ' installDispatchHorizontalColumns(root,day);\n dispatchRestoreScroll(root,scrollSnapshot);', 1)
+    extra = r'''
+<style id="dispatch-horizontal-columns-style">
+#dispatchActionsView{min-width:0;max-width:100%;box-sizing:border-box}
+#dispatchActionsView .dispatch-horizontal-track{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;box-sizing:border-box}
+#dispatchActionsView .dispatch-horizontal-track[data-dispatch-track="headings"]{scrollbar-width:none}
+#dispatchActionsView .dispatch-horizontal-track[data-dispatch-track="headings"]::-webkit-scrollbar{display:none}
+#dispatchActionsView .dispatch-horizontal-track>.dispatch-columns{grid-template-columns:repeat(3,var(--dispatch-column-width,180px));gap:10px;width:calc(3 * var(--dispatch-column-width,180px) + 20px);max-width:none}
+#dispatchActionsView .dispatch-horizontal-track>.dispatch-columns::before{display:none}
+#dispatchActionsView .dispatch-horizontal-track .dispatch-column{position:relative;min-width:0}
+#dispatchActionsView .dispatch-horizontal-track .dispatch-column+.dispatch-column::before{content:"";position:absolute;top:0;bottom:0;left:-5px;border-left:1px solid var(--line);pointer-events:none}
+</style><script>
+const dispatchHorizontalOffsets=new Map();
+function installDispatchHorizontalColumns(root,day){
+ root.dispatchHorizontalCleanup?.();
+ const grids=[root.querySelector('[data-plan-headings]'),root.querySelector('[data-plan-order-cards]')];
+ if(grids.some(grid=>!grid))return;
+ const key=String(state.bootstrap?.user?.id||'')+':'+day;
+ const tracks=grids.map((grid,index)=>{
+  const track=document.createElement('div');track.className='dispatch-horizontal-track';track.dataset.dispatchTrack=index?'cards':'headings';
+  track.tabIndex=0;track.setAttribute('role','region');track.setAttribute('aria-label',index?'Заказы: прокрутите вправо к ЦМУ':'Типы заказов: прокрутите вправо к ЦМУ');
+  grid.before(track);track.append(grid);return track;
+ });
+ let width=0,frame=0;
+ const resize=()=>{
+  const available=tracks[0].clientWidth;if(!available||available===width)return;
+  width=available;
+  const column=(available-10)/2;
+  tracks.forEach(track=>track.style.setProperty('--dispatch-column-width',column+'px'));
+  const left=Math.min(dispatchHorizontalOffsets.get(key)||0,Math.max(0,3*column+20-available));
+  tracks.forEach(track=>{track.scrollLeft=left});
+  cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>fitDispatchCardSizes());
+ };
+ tracks.forEach(track=>track.addEventListener('scroll',()=>{
+  const left=track.scrollLeft;dispatchHorizontalOffsets.set(key,left);
+  tracks.forEach(other=>{if(other!==track&&Math.abs(other.scrollLeft-left)>.5)other.scrollLeft=left});
+ },{passive:true}));
+ const observer=typeof ResizeObserver==='function'?new ResizeObserver(resize):null;
+ observer?.observe(tracks[0]);window.addEventListener('resize',resize);resize();
+ root.dispatchHorizontalCleanup=()=>{observer?.disconnect();cancelAnimationFrame(frame);window.removeEventListener('resize',resize)};
+}
+</script>'''
+    return html.replace('</body>', extra+'</body>', 1)
+
+INLINE_INDEX_HTML = _dispatch_horizontal_columns_html(INLINE_INDEX_HTML)
