@@ -45,7 +45,7 @@ STATUS_LABELS = {
     "cancelled": "Отменён",
 }
 CATEGORY_LABELS = {"standard": "Стандарт", "vip": "Вип", "elite": "Элит", "carryout": "Вынос"}
-SOURCE_LABELS = {"private": "Частный", "gbu": "ГБУ"}
+SOURCE_LABELS = {"private": "Частный", "gbu": "ГБУ", "cmu": "ЦМУ"}
 HIDDEN_TG_IDS = {630614760}
 
 
@@ -582,7 +582,7 @@ class EmployeeMembership(BaseModel):
 
 
 class OrderCreate(BaseModel):
-    source: Literal["private", "gbu"] = "private"
+    source: Literal["private", "gbu", "cmu"] = "private"
     work_date: date
     issue_time: time
     arrival_time: time | None = None
@@ -609,7 +609,7 @@ class OrderPatch(BaseModel):
     team_size: Literal[4, 6] | None = None
     organization: str | None = None
     notes: str | None = None
-    source: Literal["private", "gbu"] | None = None
+    source: Literal["private", "gbu", "cmu"] | None = None
     kickback_rub: int | None = Field(default=None, ge=0)
     agent_name: str | None = None
     agent_phone: str | None = None
@@ -949,10 +949,10 @@ def _order_external_member_count(order: Order, db: Session) -> int:
 
 def _order_dict(order: Order, db: Session, include_candidates: bool = False):
     daily_number = None
-    if order.source == "gbu":
+    if order.source in ("gbu", "cmu"):
         daily_number = int(db.execute(
             select(func.count(Order.id)).where(
-                Order.source == "gbu",
+                Order.source == order.source,
                 Order.work_date == order.work_date,
                 or_(
                     Order.issue_time < order.issue_time,
@@ -975,7 +975,7 @@ def _order_dict(order: Order, db: Session, include_candidates: bool = False):
         "public_id": order.public_id,
         "source": order.source,
         "daily_number": daily_number,
-        "display_number": daily_number if order.source == "gbu" else order.id,
+        "display_number": daily_number if order.source in ("gbu", "cmu") else order.id,
         "source_label": _label_source(order.source),
         "work_date": order.work_date.isoformat(),
         "issue_time": order.issue_time.strftime("%H:%M") if order.status != 'draft' else '',
@@ -1591,7 +1591,7 @@ def _day_summary(db: Session, work_date: date):
     completion = order_completion_data(db, work_date)
     private = sum(o.source=='private' for o in active)
     gbu = sum(o.source=='gbu' for o in active)
-    requested_by_source = {source:sum(o.team_size or 0 for o in active if o.source==source) for source in ('private','gbu')}
+    requested_by_source = {source:sum(o.team_size or 0 for o in active if o.source==source) for source in ('private','gbu','cmu')}
     effective_by_source = dispatch_pair_demand(db,active,requested_by_source)
     return {
         "requested_staff": sum(requested_by_source.values()),
@@ -1601,7 +1601,8 @@ def _day_summary(db: Session, work_date: date):
         "number_cards_count": db.scalar(select(func.count(NumberCardEvent.id)).where(NumberCardEvent.work_date == work_date, _visible_number_card())),
         "order_completion": completion,
         "photo_reports": photo_report_counts(db, work_date),
-        "orders_total": private + gbu,
+        "orders_total": len(active),
+        "cmu_count": sum(o.source=='cmu' for o in active),
         "private_count": private,
         "gbu_count": gbu,
         "complete_count": sum(1 for o in active if o.status in {"ready", "sent", "brigadier_confirmed", "closed"}),
@@ -1789,6 +1790,7 @@ def _registered_agent_tg_id_by_phone(db: Session, phone: str):
 
 
 def _create_order(db: Session, data: OrderCreate) -> Order:
+    if data.source in ('gbu','cmu'): data.organization = SOURCE_LABELS[data.source]
     dispatch_validate_category(data.source, data.category, data.team_size)
     kickback = data.kickback_rub
     if not kickback and "марин" in data.organization.lower():
@@ -2461,7 +2463,7 @@ def readiness_summary(work_date: date, db: Session = Depends(get_db), user: Tele
     result = readiness_summary_data(db, work_date)
     orders = list(db.scalars(select(Order).where(Order.work_date == work_date, Order.status != 'cancelled')))
     requested = {source: sum(order.team_size or 0 for order in orders if order.source == source)
-        for source in ('private', 'gbu')}
+        for source in ('private', 'gbu', 'cmu')}
     effective = dispatch_pair_demand(db, orders, requested)
     result['order_demand'] = {'work_date': work_date.isoformat(), 'orders_total': len(orders),
         'requested_staff': sum(requested.values()), 'requested_staff_effective': sum(effective.values())}
@@ -4857,6 +4859,7 @@ def edit_dispatch_count(work_date: date, change: DispatchCountChange,
 ORDER_COUNT_TYPES = {
     'private': ['standard:3', 'standard:4', 'standard:5', 'standard:6', 'vip:4', 'vip:6', 'elite:4', 'elite:6', 'carryout:2', 'carryout:3', 'carryout:4'],
     'gbu': ['standard:4', 'standard:6', 'elite:4', 'elite:6'],
+    'cmu': [f'{category}:{size}' for category in ('standard', 'vip', 'elite') for size in (4, 6, 8)],
 }
 
 
@@ -4888,7 +4891,7 @@ def _category_counts(db, work_date, source):
         counts.update(json.loads(row.payload))
         return {'counts': counts, 'unallocated': row.unallocated, 'total': sum(counts.values())+row.unallocated, 'version': row.version}
     manual = db.get(DispatchDayCounts, work_date)
-    old_total = getattr(manual, source+'_count') if manual else None
+    old_total = getattr(manual, source+'_count', None) if manual else None
     unallocated = 0
     if old_total is not None:
         # Old numeric overrides have no reliable category breakdown.
@@ -4916,7 +4919,8 @@ VLAD_ALLOWANCE_RATE_CENTS = 10000  # 100 ₽ per requested staff place, excludin
 
 
 def _vlad_allowance_cents(db, work_date):
-    return _requested_staff_from_orders(db, work_date, include_carryouts=False) * VLAD_ALLOWANCE_RATE_CENTS
+    counts = _requested_staff_by_source(db, work_date, include_carryouts=False)
+    return sum(count * (5000 if source == 'cmu' else 10000) for source, count in counts.items())
 
 
 def _vlad_allowance_month(db, month):
@@ -4927,8 +4931,8 @@ def _vlad_allowance_month(db, month):
         work_date = first.replace(day=day)
         amount = _vlad_allowance_cents(db, work_date)
         daily.append({"work_date": work_date.isoformat(), "day": day,
-                      "staff_count": amount // VLAD_ALLOWANCE_RATE_CENTS, "amount": amount})
-    return {"month": month, "days": days, "rate": VLAD_ALLOWANCE_RATE_CENTS, "daily": daily,
+                      "staff_count": _requested_staff_from_orders(db, work_date, include_carryouts=False), "amount": amount})
+    return {"month": month, "days": days, "rate": VLAD_ALLOWANCE_RATE_CENTS, "rates_by_source": {"private":10000,"gbu":10000,"cmu":5000}, "daily": daily,
             "first": sum(x["amount"] for x in daily if x["day"] <= 15),
             "second": sum(x["amount"] for x in daily if x["day"] >= 16),
             "total": sum(x["amount"] for x in daily)}
@@ -4942,12 +4946,12 @@ def get_vlad_allowance(month: str, db: Session = Depends(get_db), user: Telegram
 
 
 @app.get('/api/order-counts/{work_date}/{source}')
-def get_category_counts(work_date: date, source: Literal['private','gbu'], db: Session=Depends(get_db), user: TelegramUser=Depends(require_admin)):
+def get_category_counts(work_date: date, source: Literal['private','gbu','cmu'], db: Session=Depends(get_db), user: TelegramUser=Depends(require_admin)):
     return _category_counts(db,work_date,source)
 
 
 @app.put('/api/order-counts/{work_date}/{source}')
-def save_category_counts(work_date: date, source: Literal['private','gbu'], change: CategoryCountsChange,
+def save_category_counts(work_date: date, source: Literal['private','gbu','cmu'], change: CategoryCountsChange,
                          db: Session=Depends(get_db), user: TelegramUser=Depends(require_admin)):
     if (not set(ORDER_COUNT_TYPES[source]).issubset(change.counts)
             or any(not valid_order_count_key(source,k) for k in change.counts)
@@ -5013,7 +5017,7 @@ class NumberCardInput(BaseModel):
     tg_id: int = Field(gt=0)
     full_name: str = Field(max_length=200)
     phone: str = Field(max_length=50)
-    source: Literal["private", "gbu"]
+    source: Literal["private", "gbu", "cmu"]
     surname: str = Field(max_length=100)
     sent_at: datetime
 
@@ -5164,7 +5168,7 @@ class PhotoReportInput(BaseModel):
     report_key: str = Field(min_length=1, max_length=180)
     tg_id: int = Field(gt=0)
     work_date: date
-    source: Literal['private', 'gbu']
+    source: Literal['private', 'gbu', 'cmu']
     active: bool = True
 
 
@@ -5219,7 +5223,7 @@ def save_order_report_media(data: OrderReportMediaInput, db: Session = Depends(g
     card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.chat_id == int(chat),
         NumberCardEvent.message_id == int(message), NumberCardEvent.tg_id == data.tg_id,
         NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
-    if not card or (data.stage == 2 and card.source != 'gbu'):
+    if not card or (data.stage == 2 and card.source not in ('gbu', 'cmu')):
         raise HTTPException(404, 'Заказ не найден')
     raw = _report_media_bytes(data.media)
     if raw is None and not re.fullmatch(r'[A-Za-z0-9_-]{10,512}', data.media):
@@ -5322,7 +5326,7 @@ async def read_order_report_media(card_id: int, stage: int,
         raise HTTPException(403, 'Фото доступны владельцу и диспетчерам')
     card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
         NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
-    if not card or (stage == 2 and card.source != 'gbu'):
+    if not card or (stage == 2 and card.source not in ('gbu','cmu')):
         raise HTTPException(404, 'Фото не найдено')
     row = db.get(OrderReportMedia, (f'card:{card.chat_id}:{card.message_id}', stage))
     if not row:
@@ -5375,18 +5379,18 @@ def effective_order_photo(db: Session, card):
     photo = db.get(PhotoReportEvent, key)
     override = db.get(OrderPhotoOverride, card.id)
     first = bool(control.first_received if control else photo and photo.active)
-    second = bool(control and control.second_received) if card.source == 'gbu' else False
+    second = bool(control and control.second_received) if card.source in ('gbu', 'cmu') else False
     # Older imports can contain the actual pictures without matching control
     # flags. Read only stage numbers, never the image payload, to reconcile them.
-    if not first or (card.source == 'gbu' and not second):
+    if not first or (card.source in ('gbu', 'cmu') and not second):
         media_stages = set(db.scalars(select(OrderReportMedia.stage).where(
             OrderReportMedia.report_key == key,
             OrderReportMedia.media != '',
-            OrderReportMedia.stage.in_((1, 2) if card.source == 'gbu' else (1,)))))
+            OrderReportMedia.stage.in_((1, 2) if card.source in ('gbu', 'cmu') else (1,)))))
         first = first or 1 in media_stages
-        second = card.source == 'gbu' and (second or 2 in media_stages)
+        second = card.source in ('gbu', 'cmu') and (second or 2 in media_stages)
     manual_first = override.first_received if override else None
-    manual_second = override.second_received if override and card.source == 'gbu' else None
+    manual_second = override.second_received if override and card.source in ('gbu', 'cmu') else None
     return {'first_received': first if manual_first is None else manual_first,
             'second_received': second if manual_second is None else manual_second,
             'first_manual': manual_first is not None, 'second_manual': manual_second is not None,
@@ -5402,7 +5406,7 @@ def set_photo_override(event_id: int, data: OrderPhotoOverrideInput,
         _visible_number_card()).with_for_update())
     if card is None:
         raise HTTPException(404, 'Заказ не найден или удалён')
-    if card.source not in ('private', 'gbu') or (data.stage == 2 and card.source != 'gbu'):
+    if card.source not in ('private', 'gbu', 'cmu') or (data.stage == 2 and card.source not in ('gbu', 'cmu')):
         raise HTTPException(400, 'У частного заказа одна отметка фото')
     job = db.get(NumberReassignment, event_id)
     if job and job.status == 'pending':
@@ -5489,7 +5493,7 @@ def list_brigade_contact_orders(work_date:date, db:Session=Depends(get_db),
 
 
 @app.get('/api/photo-control')
-def list_photo_control(work_date:date, source:Literal['private','gbu'],
+def list_photo_control(work_date:date, source:Literal['private','gbu','cmu'],
         db:Session=Depends(get_db), user:TelegramUser=Depends(require_admin)):
     cards=db.scalars(select(NumberCardEvent).where(NumberCardEvent.work_date==work_date,
         NumberCardEvent.source==source,_visible_number_card())).all()
@@ -5522,18 +5526,18 @@ def bot_photo_report(data: PhotoReportInput, db: Session = Depends(get_db)):
 
 
 def photo_report_counts(db: Session, work_date: date):
-    counts = {'private': 0, 'gbu': 0, 'gbu_first': 0, 'gbu_second': 0}
+    counts = {'private': 0, 'gbu': 0, 'cmu': 0, 'gbu_first': 0, 'gbu_second': 0, 'cmu_first':0, 'cmu_second':0}
     cards = db.scalars(select(NumberCardEvent).where(
         NumberCardEvent.work_date == work_date, _visible_number_card())).all()
     for card in cards:
-        if card.source not in {'private', 'gbu'}:
+        if card.source not in {'private', 'gbu', 'cmu'}:
             continue
         photo = effective_order_photo(db, card)
         if photo['first_received']:
             counts[card.source] += 1
-        if card.source == 'gbu':
-            counts['gbu_first'] += int(bool(photo['first_received']))
-            counts['gbu_second'] += int(bool(photo['second_received']))
+        if card.source in ('gbu', 'cmu'):
+            counts[card.source+'_first'] += int(bool(photo['first_received']))
+            counts[card.source+'_second'] += int(bool(photo['second_received']))
     return counts
 
 
@@ -5624,7 +5628,7 @@ def bot_order_completion(work_date: date, db: Session = Depends(get_db)):
     result['photo_overrides'] = {
         f'card:{r.chat_id}:{r.message_id}': {
             'first_received': overrides[r.id].first_received,
-            'second_received': overrides[r.id].second_received if r.source == 'gbu' else None}
+            'second_received': overrides[r.id].second_received if r.source in ('gbu','cmu') else None}
         for r in rows if r.id in overrides}
     return result
 
@@ -8274,7 +8278,7 @@ def cabinet_command_create(data: CabinetCommandInput, db: Session = Depends(get_
                 size = values['frame_team_size']
                 if type(size) is not int or size not in (2, 3, 4, 5, 6, 7, 8, 9, 10):
                     raise HTTPException(422, 'Укажите количество сотрудников для фото')
-                if card.source == 'gbu':
+                if card.source in ('gbu', 'cmu'):
                     assigned = cabinet_photo_team_sizes(db, [card]).get(card.id)
                     if assigned is None:
                         raise HTTPException(409, 'Диспетчер ещё не указал состав заказа ГБУ')
@@ -8288,7 +8292,7 @@ def cabinet_command_create(data: CabinetCommandInput, db: Session = Depends(get_
             ordinal = values.get('ordinal')
             if type(ordinal) is not int or ordinal not in {1, 2} or (card.source == 'private' and ordinal != 1):
                 raise HTTPException(400, 'Откройте карточку фото заново')
-            if card.source == 'gbu' and ordinal == 1:
+            if card.source in ('gbu', 'cmu') and ordinal == 1:
                 raw_surname = card.surname
                 surname = ' '.join(raw_surname.split()).upper() if isinstance(raw_surname, str) else ''
                 if not surname or len(surname) > 100 or not re.fullmatch(r"[А-ЯЁA-Z\s.'’\-]+", surname):
@@ -9538,15 +9542,16 @@ def gbu_control_earning_details(db, work_date):
 
 
 def cabinet_photo_team_sizes(db, cards):
-    by_day = {day: gbu_control_earning_details(db, day)
-              for day in {card.work_date for card in cards if card.source == 'gbu'}}
-    return {card.id: by_day[card.work_date].get(f'card:{card.id}', {}).get('team_size')
-            for card in cards if card.source == 'gbu'}
-
+    return {card.id:(cabinet_assigned_spec(db,card) or {}).get('team_size')
+            for card in cards if card.source in ('gbu','cmu')}
 
 def control_order_spec(source, gbu_detail, meta, cash):
     """Return category and size only, never financial data."""
-    if source == 'gbu':
+    if source == 'cmu':
+        detail = gbu_detail or meta.get('dispatch_spec') or {}
+        category, size = detail.get('category'), detail.get('team_size')
+        allowed = {key:(4,6,8) for key in ('standard','vip','elite')}
+    elif source == 'gbu':
         category, size = (gbu_detail or {}).get('category'), (gbu_detail or {}).get('team_size')
         allowed = {'standard': (4, 6), 'elite': (4, 6)}
     else:
@@ -9565,7 +9570,7 @@ def cabinet_assigned_spec(db, card):
     if planned and db.get(DispatchPlan, planned.id):
         return {'category':planned.category, 'team_size':planned.team_size}
     meta = cabinet_extra_state(db, card)
-    detail = gbu_control_earning_details(db, card.work_date).get(f'card:{card.id}') if card.source == 'gbu' else None
+    detail = gbu_control_earning_details(db, card.work_date).get(f'card:{card.id}') if card.source in ('gbu', 'cmu') else None
     return control_order_spec(card.source, detail, meta, meta.get('cash'))
 
 
@@ -9618,7 +9623,7 @@ def dispatch_spec_context(db, user, card_id, trusted_native=False):
     dispatcher = order_spec_dispatcher(db, user.id)
     card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
         NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()).with_for_update())
-    if not card or card.source not in {'private', 'gbu'}:
+    if not card or card.source not in {'private', 'gbu', 'cmu'}:
         raise HTTPException(404, 'Заказ не найден')
     if not dispatcher and not order_spec_own_access(db, user.id, card, trusted_native):
         raise HTTPException(403, 'Можно выбрать параметры только своего заказа с 20 октября')
@@ -9663,6 +9668,7 @@ def save_order_spec_values(card_id, change, db, user, trusted_native=False):
         raise HTTPException(409, 'Заказ уже закрыт. Для изменения категории или количества людей обратитесь к диспетчеру')
     allowed = {'standard': (4, 6), 'elite': (4, 6)} if card.source == 'gbu' else {
         'standard': (2, 3, 4, 5, 6, 7, 8, 9, 10), 'vip': (2, 3, 4, 5, 6, 7, 8, 9, 10), 'elite': (2, 3, 4, 5, 6, 7, 8, 9, 10), 'carryout': (2, 3, 4)}
+    if card.source == 'cmu': allowed = {key:(4,6,8) for key in ('standard','vip','elite')}
     if change.team_size not in allowed.get(change.category, ()):
         raise HTTPException(422, 'Такой состав недоступен для выбранной категории')
     if change.version != version:
@@ -9735,7 +9741,7 @@ def owner_brigade_control(work_date: date, db: Session = Depends(get_db),
     if not _dispatcher_access(db, user.id) or cabinet_kind(db, user.id) not in {'owner', 'assistant'}:
         raise HTTPException(403, 'Контроль доступен владельцу и помощникам с диспетчерской')
     cards = db.scalars(select(NumberCardEvent).where(NumberCardEvent.work_date == work_date,
-        NumberCardEvent.source.in_(('private', 'gbu')), NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS),
+        NumberCardEvent.source.in_(('private', 'gbu', 'cmu')), NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS),
         _visible_number_card())).all()
     statuses = number_card_statuses(db, cards)
     contacts = _order_contact_states(db, work_date)
@@ -9750,11 +9756,12 @@ def owner_brigade_control(work_date: date, db: Session = Depends(get_db),
     media_by_key = {}
     for media_row in media_rows:
         media_by_key.setdefault(media_row.report_key, []).append(media_row)
-    earning_details = gbu_control_earning_details(db, work_date) if any(c.source == 'gbu' for c in cards) else {}
+    earning_details = gbu_control_earning_details(db, work_date) if any(c.source in ('gbu', 'cmu') for c in cards) else {}
     cash_by_card = {(r.event_id, r.tg_id): {'category': r.category, 'team_size': r.team_size}
         for r in db.scalars(select(CabinetOrderCash).where(CabinetOrderCash.event_id.in_([c.id for c in cards])))} if cards else {}
     confirmed_roster_keys = {record.report_key for record in db.scalars(select(GbuPayrollRoster).where(
         GbuPayrollRoster.report_key.in_(keys)))} if keys else set()
+    confirmed_roster_keys.update(record.report_key for record in db.scalars(select(CmuPayrollRoster).where(CmuPayrollRoster.report_key.in_(keys))))
     items = []
     for card, key in zip(cards, keys):
         row = states.get(key)
@@ -9766,14 +9773,14 @@ def owner_brigade_control(work_date: date, db: Session = Depends(get_db),
             meta = {}
         photo = effective_order_photo(db, card)
         employee = employees.get(card.tg_id)
-        required = 2 if card.source == 'gbu' else 1
+        required = 2 if card.source in ('gbu', 'cmu') else 1
         received = int(bool(photo['first_received'])) + (int(bool(photo['second_received'])) if required == 2 else 0)
         planned = dispatch_order_for_card(db, card)
         assigned_spec = {'category':planned.category,'team_size':planned.team_size} if planned and db.get(DispatchPlan,planned.id) else None
         items.append({'id': card.id, 'source': card.source, 'surname': card.surname,
             'work_date': card.work_date.isoformat(),
-            'crew_confirmed': card.source == 'gbu' and key in confirmed_roster_keys,
-            'gbu_earning_detail': (assigned_spec or earning_details.get(f'card:{card.id}')) if card.source == 'gbu' else None,
+            'crew_confirmed': card.source in ('gbu', 'cmu') and key in confirmed_roster_keys,
+            'gbu_earning_detail': (assigned_spec or earning_details.get(f'card:{card.id}')) if card.source in ('gbu', 'cmu') else None,
             'order_spec': assigned_spec or control_order_spec(card.source, earning_details.get(f'card:{card.id}'), meta,
                 cash_by_card.get((card.id, card.tg_id))),
             'employee': _employee_dict(employee) if employee else {'full_name': card.full_name, 'phone': card.phone},
@@ -9784,7 +9791,7 @@ def owner_brigade_control(work_date: date, db: Session = Depends(get_db),
             'photos_complete': received == required, 'completed': meta.get('tea_received') is True,
             'tea_amount': meta.get('tea_amount') if meta.get('tea_received') is True else None})
     totals = {}
-    for source in ('private', 'gbu'):
+    for source in ('private', 'gbu', 'cmu'):
         entries = [item for item in items if item['source'] == source]
         expected = int(_category_counts(db, work_date, source)['total'])
         totals[source] = {'orders': max(expected, len(entries)), 'cards': len(entries),
@@ -9793,7 +9800,7 @@ def owner_brigade_control(work_date: date, db: Session = Depends(get_db),
             'first_photos': sum(bool(item['first_received']) for item in entries),
             'second_photos': sum(bool(item['second_received']) for item in entries),
             'completed': sum(item['completed'] for item in entries)}
-    totals['all'] = {field: totals['private'][field] + totals['gbu'][field] for field in totals['private']}
+    totals['all'] = {field: sum(totals[source][field] for source in ('private','gbu','cmu')) for field in totals['private']}
     # Preserve the contact-time order established above, including across sources.
     # An order's category must not move it ahead of an earlier scheduled call.
     return JSONResponse({'work_date': work_date.isoformat(), 'items': items, 'totals': totals,
@@ -11781,7 +11788,7 @@ def order_count_table(month: str, db: Session = Depends(get_db),
         staff = sum(int(key.rsplit(':', 1)[1]) * count
                     for values in sources.values() for key, count in values['counts'].items())
         daily.append({'date': work_date.isoformat(), 'day': number,
-                      'private': sources['private']['total'], 'gbu': sources['gbu']['total'],
+                      'private': sources['private']['total'], 'gbu': sources['gbu']['total'], 'cmu': sources['cmu']['total'],
                       'total': sum(values['total'] for values in sources.values()),
                       'staff_count': staff,
                       'unallocated': sum(values['unallocated'] for values in sources.values()),
@@ -11789,7 +11796,7 @@ def order_count_table(month: str, db: Session = Depends(get_db),
 
     def totals(rows):
         result = {key: sum(row[key] for row in rows)
-                  for key in ('private', 'gbu', 'total', 'staff_count', 'unallocated')}
+                  for key in ('private', 'gbu', 'cmu', 'total', 'staff_count', 'unallocated')}
         result['sources'] = {}
         for source in ORDER_COUNT_TYPES:
             counts = dict.fromkeys(ORDER_COUNT_TYPES[source], 0)
@@ -14036,20 +14043,20 @@ class DispatchBlankState(Base):
 
 class DispatchBlankInput(BaseModel):
     work_date: date
-    source: Literal['private','gbu']
+    source: Literal['private','gbu','cmu']
     request_key: StrictStr = Field(pattern=r'^[a-zA-Z0-9_-]{16,64}$')
 
 
 class DispatchBlankDeleteInput(BaseModel):
     work_date: date
     request_key: StrictStr | None = Field(default=None,max_length=64)
-    source: Literal['private','gbu']
+    source: Literal['private','gbu','cmu']
     number: StrictInt = Field(ge=1,le=1000)
 
 
 class DispatchPlanInput(BaseModel):
     work_date: date
-    source: Literal['private', 'gbu']
+    source: Literal['private', 'gbu', 'cmu']
     agent_name: StrictStr = Field(default='', max_length=200)
     agent_phone: StrictStr = Field(default='', max_length=50)
     agent_phone_auto: StrictBool = False
@@ -14369,12 +14376,16 @@ def dispatch_workloads(db, day, exclude_order_id=None):
         if roster.report_key in covered: continue
         for member in json.loads(roster.payload)['crew']:
             loads[member['id']]=loads.get(member['id'],0)+1
+    for record in db.scalars(select(CmuPayrollRoster).where(CmuPayrollRoster.work_date==day)):
+        if record.report_key in covered: continue
+        for member in json.loads(record.payload)['crew']:
+            loads[member['id']]=loads.get(member['id'],0)+1
     return loads
 
 
 def dispatch_slot_layout(db, day, rows):
     mapping={};empty={}
-    for source in ('private','gbu'):
+    for source in ('private','gbu','cmu'):
         active=[o for o in rows if o.work_date==day and o.source==source and o.status!='cancelled']
         active.sort(key=(lambda o:(dispatch_gbu_elite_priority(o),o.id)) if source=='gbu' else (lambda o:o.id))
         for number,order in enumerate(active,1):mapping[order.id]=number
@@ -14382,7 +14393,7 @@ def dispatch_slot_layout(db, day, rows):
         saved=json.loads(state.payload) if state else {}
         # Older states hid specific slot numbers; retain the number of visible
         # cards, then label the survivors consecutively from one.
-        old_limit=max(5,int(saved.get('limit',5))) if 'compact_limit' not in saved else int(saved['compact_limit'])
+        old_limit=max(1 if source=='cmu' else 5,int(saved.get('limit',1 if source=='cmu' else 5))) if 'compact_limit' not in saved else int(saved['compact_limit'])
         total=max(len(active),old_limit-len(set(saved.get('removed',[]))))
         empty[source]=list(range(len(active)+1,total+1))
     return mapping,empty
@@ -14437,7 +14448,7 @@ def dispatch_board_data(db, day):
     gbu_rows = iter(sorted((order for order in rows if order.source == 'gbu'),
         key=lambda order: (dispatch_gbu_elite_priority(order), mapping[order.id])))
     rows = [next(gbu_rows) if order.source == 'gbu' else order for order in rows]
-    numbers = {'private': 0, 'gbu': 0}
+    numbers = {'private': 0, 'gbu': 0, 'cmu': 0}
     items = []
     for order in rows:
         numbers[order.source] += 1
@@ -14690,6 +14701,10 @@ def dispatch_agent_lookup(name: str, db: Session = Depends(get_db), user: Telegr
 
 
 def dispatch_validate_category(source, category, size):
+    if source == 'cmu':
+        if category not in ('standard', 'vip', 'elite') or size not in (4, 6, 8):
+            raise HTTPException(422, 'ЦМУ: Стандарт, VIP или Элит; 4, 6 или 8 человек')
+        return
     if source == 'gbu' and category not in {'standard', 'elite'}:
         raise HTTPException(422, 'В ГБУ только Стандарт и Элит')
     allowed = {2, 3, 4} if category == 'carryout' else ({4, 6} if source == 'gbu' else {2, 3, 4, 5, 6, 7, 8, 9, 10})
@@ -14698,6 +14713,8 @@ def dispatch_validate_category(source, category, size):
 
 
 def dispatch_validate_plan(data):
+    if data.source in ('gbu', 'cmu'):
+        data.organization = 'ЦМУ' if data.source == 'cmu' else 'ГБУ'
     missing = [key for key in ('category','team_size','deceased_name','issue_time')
         if not (getattr(data,key).strip() if isinstance(getattr(data,key),str) else getattr(data,key))]
     if data.source == 'gbu' and data.category is not None and data.category not in {'standard', 'elite'}:
@@ -14723,6 +14740,7 @@ def dispatch_editable(db, order, revision):
 def dispatch_create(data: DispatchPlanInput, db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)):
     dispatch_guard(db, user)
     dispatch_day_lock(db, data.work_date)
+    if data.source in ('gbu','cmu'): data.organization = SOURCE_LABELS[data.source]
     existing = db.scalar(select(DispatchPlan).where(DispatchPlan.request_key == data.request_key))
     if existing:
         meta = json.loads(existing.payload)
@@ -15145,6 +15163,8 @@ def dispatch_card(card_id: int, db: Session = Depends(get_db), user: TelegramUse
 def dispatch_approve(order_id: int, data: DispatchRevision, db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)):
     dispatch_guard(db,user)
     order=db.get(Order,order_id)
+    if order and order.source == 'cmu':
+        return cmu_approve_order(order, data, db, user)
     if not order or order.source!='gbu': raise HTTPException(404,'Заказ ГБУ не найден')
     if order.status=='draft': raise HTTPException(409,'Сначала дополните черновик заказа')
     dispatch_day_lock(db,order.work_date)
@@ -15192,7 +15212,7 @@ def dispatch_crew_person(person):
 
 
 def dispatch_message(order, number):
-    source='ГБУ ⬛️' if order['source']=='gbu' else 'Частный'
+    source=SOURCE_LABELS.get(order['source'], 'Заказ')
     lines=[f'<b>Заказ: {source}</b>',
         f'<b>Дата: {date.fromisoformat(str(order["work_date"])).strftime("%d.%m.%Y")}</b>',
         f'Агент: {escape(order["agent_name"])} · {escape(order["agent_phone"])}',
@@ -15213,7 +15233,7 @@ def dispatch_message(order, number):
     if not fields: lines.append(escape(order.get('route') or '—'))
     partner = order.get('paired_order')
     if partner:
-        label = 'ГБУ ⬛️' if partner['source'] == 'gbu' else 'Частный'
+        label = SOURCE_LABELS.get(partner['source'], 'Заказ')
         lines.append(f'Сдвоен с: {label} · {escape(partner.get("deceased_name") or "фамилия не указана")}')
     if order.get('notes'): lines+=['',f'Комментарий: {escape(order["notes"])}']
     lines+=['','Состав:']
@@ -15574,7 +15594,7 @@ def dispatch_crew_change_text(before, after):
     old_external=int(before.get('external_member_count') or 0)
     new_external=int(after.get('external_member_count') or 0)
     if not removed and not added and old_external==new_external: return None
-    source='ГБУ' if after['source']=='gbu' else 'Частный'
+    source=SOURCE_LABELS.get(after['source'], 'Заказ')
     lines=['<b>В заказе произошли изменения</b>',
         escape(f"{source} · {after['deceased_name']} · {after['work_date']}")]
     if removed:
@@ -16988,7 +17008,7 @@ def cabinet_readonly_crew(card_id: int, db: Session = Depends(get_db), user: Tel
     if not _can_use_owner_cabinet(db, user.id):
         raise HTTPException(403, 'Кабинет недоступен')
     card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
-        NumberCardEvent.tg_id == user.id, NumberCardEvent.source == 'gbu', _visible_number_card()))
+        NumberCardEvent.tg_id == user.id, NumberCardEvent.source in ('gbu', 'cmu'), _visible_number_card()))
     if not card:
         raise HTTPException(404, 'Заказ ГБУ не найден')
     order = dispatch_order_for_card(db, card)
@@ -19895,7 +19915,7 @@ def gbu_allocation_cowork_history(db, cashier_employee_ids, recipient_ids, as_of
             return {}
 
     orders = {o.id: o for o in db.scalars(select(Order).where(
-        Order.work_date <= as_of, Order.source.in_(('private', 'gbu'))))}
+        Order.work_date <= as_of, Order.source.in_(('private', 'gbu', 'cmu'))))}
     plans = {p.order_id: p for p in db.scalars(select(DispatchPlan).where(
         DispatchPlan.order_id.in_(list(orders))))} if orders else {}
     metas = {oid: payload(plan.payload) for oid, plan in plans.items()}
@@ -24255,3 +24275,194 @@ function gbuIncomeTotalsHtml(data){
 
 
 INLINE_INDEX_HTML = _gbu_income_totals_html(INLINE_INDEX_HTML)
+
+
+# CMU has its own immutable confirmed payroll snapshots and no car surcharge.
+CMU_CLIENT_RATES = {
+    'standard': {4:8800, 6:13200, 8:17600},
+    'vip': {4:10000, 6:15000, 8:20000},
+    'elite': {4:13200, 6:19800, 8:26400},
+}
+class CmuPayrollRoster(Base):
+    __tablename__ = 'cmu_payroll_rosters'
+    report_key = Column(String(180), primary_key=True)
+    work_date = Column(Date, nullable=False, index=True)
+    payload = Column(String, nullable=False)
+    created_by = Column(BigInteger, nullable=False)
+
+def cmu_staff_pay(category, is_brigadier, name='', metro=''):
+    rates = {'standard': (2500,1700), 'vip': (2650,1850), 'elite': (3000,2600)}
+    if category not in rates: raise ValueError('Не указана категория ЦМУ')
+    return rates[category][0 if is_brigadier else 1]
+
+def cmu_approve_order(order, data, db, user):
+    dispatch_guard(db,user)
+    if not order or order.source!='cmu': raise HTTPException(404,'Заказ ЦМУ не найден')
+    if order.status=='draft': raise HTTPException(409,'Сначала дополните черновик заказа')
+    dispatch_day_lock(db,order.work_date)
+    plan=db.get(DispatchPlan,order.id)
+    if plan and plan.approved_card_id: return {'ok':True,'already_approved':True}
+    dispatch_editable(db,order,data.revision)
+    card=dispatch_match_card(db,order)
+    if not card or not effective_order_photo(db,card).get('first_received'):
+        raise HTTPException(409,'Нужно выставить номер и первое фото этого заказа')
+    detail=_order_dict(order,db)
+    if not detail['composition_complete']: raise HTTPException(409,'Состав не назначен полностью')
+    if order.category not in {'standard','vip','elite'}:
+        raise HTTPException(409,'В ЦМУ только Стандарт и Элит. Исправьте категорию заказа перед подтверждением')
+    key=f'card:{card.chat_id}:{card.message_id}'
+    if db.get(CmuPayrollRoster,key):
+        raise HTTPException(409,'Этот заказ уже есть в зарплате. Проверьте ранее подтверждённый состав')
+    crew=[]
+    assignments=dispatch_assignments(db,order)
+    locked=list(db.scalars(select(Employee).where(Employee.id.in_([a.employee_id for a in assignments])).order_by(Employee.id).with_for_update()))
+    external_member_count=detail['external_member_count']
+    # These employees are already assigned to this order. Leaving the group or
+    # being archived later must not invalidate their recorded work/payroll.
+    # New crew additions are checked separately in _dispatch_set_crew.
+    if len(locked)+external_member_count!=order.team_size or any(p.tg_id in HIDDEN_TG_IDS for p in locked):
+        raise HTTPException(409,'Список сотрудников изменился')
+    for a in sorted(assignments,key=lambda a:a.role!='brigadier'):
+        p=a.employee
+        crew.append({'id':p.id,'name':_employee_dict(p)['display_name'],'role':a.role,
+            'amount':cmu_staff_pay(order.category,a.role=='brigadier',p.full_name,p.metro)})
+    db.add(CmuPayrollRoster(report_key=key,work_date=order.work_date,payload=json.dumps({
+        'category':order.category,'crew':crew,'external_member_count':external_member_count,
+        'dispatch_order_id':order.id},ensure_ascii=False),created_by=user.id))
+    if not plan:
+        plan=DispatchPlan(order_id=order.id,request_key=secrets.token_hex(16),payload='{}');db.add(plan)
+    plan.approved_card_id=card.id
+    db.commit();return {'ok':True}
+
+
+@app.get('/api/cmu-staff-payroll')
+def cmu_staff_payroll(month: str, db: Session=Depends(get_db), user: TelegramUser=Depends(require_app_user)):
+    _require_gbu_payroll_owner(db,user)
+    dispatch_guard(db,user)
+    if not re.fullmatch(r'[1-9]\d{3}-(0[1-9]|1[0-2])',month):
+        raise HTTPException(422,'Выберите месяц')
+    start=date.fromisoformat(month+'-01')
+    end=start.replace(year=start.year+1,month=1) if start.month==12 else start.replace(month=start.month+1)
+    orders=[];people={};missing=[]
+    # Query the entire month, including every independently numbered CMU order.
+    for order in db.scalars(select(Order).where(Order.source=='cmu',Order.status!='cancelled',Order.work_date>=start,Order.work_date<end).order_by(Order.work_date,Order.id)):
+        card=dispatch_match_card(db,order)
+        record=db.get(CmuPayrollRoster,f'card:{card.chat_id}:{card.message_id}') if card else None
+        item={'order_id':order.id,'card_id':card.id if card else None,'date':order.work_date.isoformat(),
+            'surname':order.deceased_name,'category':order.category,'team_size':order.team_size,
+            'revenue':CMU_CLIENT_RATES.get(order.category,{}).get(order.team_size,0),'salary':0,'crew':[], 'confirmed':bool(record)}
+        if record:
+            saved=json.loads(record.payload);crew=list(saved['crew'])
+            for i in range(int(saved.get('external_member_count') or 0)):
+                crew.append({'id':-1,'name':'Сторонний чел.','role':'member','amount':cmu_staff_pay(saved['category'],False)})
+            item['crew']=crew;item['salary']=sum(p['amount'] for p in crew)
+            for member in crew:
+                person=people.setdefault(member['id'],{'id':member['id'],'name':member['name'],'amount':0,'exits':0,'orders':[]})
+                person['amount']+=member['amount'];person['exits']+=1
+                person['orders'].append({'date':item['date'],'surname':item['surname'],'category':item['category'],'amount':member['amount'],'role':member['role']})
+        else: missing.append({'date':item['date'],'surname':item['surname']})
+        item['income']=item['revenue']-item['salary'];orders.append(item)
+    return JSONResponse({'month':month,'orders':orders,'employees':sorted(people.values(),key=lambda x:(-x['amount'],x['name'])),
+        'missing':missing,'total':sum(p['amount'] for p in people.values()),'revenue':sum(o['revenue'] for o in orders)},headers={'Cache-Control':'private, no-store'})
+
+
+def _cmu_orders_html(html):
+    import re
+    # Source titles are exact; a CMU card never inherits the GBU symbol.
+    pattern = r"([\w?.]+)\s*===\s*'gbu'\s*\?\s*'([^']*)'\s*:\s*'([^']*)'"
+    def source_title(match):
+        value, yes, no = match.groups()
+        if 'ГБУ' in yes and ('Част' in no or 'част' in no):
+            return f"({value}==='cmu'?'ЦМУ':{match.group(0)})"
+        return match.group(0)
+    html=re.sub(pattern,source_title,html)
+    for old,new in [("['private','gbu']","['private','gbu','cmu']"),("['private', 'gbu']","['private', 'gbu', 'cmu']"),('["private","gbu"]','["private","gbu","cmu"]')]:html=html.replace(old,new)
+    html=html.replace("const source=x.source==='gbu'?'gbu':'private'", "const source=['gbu','cmu'].includes(x.source)?x.source:'private'")
+    html=html.replace("allowed=carryout?[2,3,4]:[4,6]", "allowed=source==='cmu'?[4,6,8]:carryout?[2,3,4]:[4,6]")
+    html=html.replace("source==='gbu'?{standard:'Стандарт',elite:'Элит'}:", "source==='cmu'?{standard:'Стандарт',vip:'Вип',elite:'Элит'}:source==='gbu'?{standard:'Стандарт',elite:'Элит'}:")
+    html=html.replace("input('organization','От кого заказ',order?.organization||'','maxlength=\"200\"')", "input('organization','От кого заказ',source==='cmu'?'ЦМУ':source==='gbu'?'ГБУ':order?.organization||'','maxlength=\"200\" '+(source==='private'?'':'readonly'))")
+    html=html.replace("...fields,agent_phone:domesticAgentPhone", "...fields,organization:source==='cmu'?'ЦМУ':source==='gbu'?'ГБУ':fields.organization,agent_phone:domesticAgentPhone")
+    html=html.replace("card.source!=='gbu'||", "!['gbu','cmu'].includes(card.source)||")
+    html=html.replace("if(card.source!=='gbu')return result;", "if(!['gbu','cmu'].includes(card.source))return result;")
+    # Photo workflow requires two images for both public sources; finance remains isolated.
+    names={'controlPhotoMarkers','ownerCabinetPhotoStatus','ownerCabinetNextAction','ownerCabinetDetailHtml','ownerCabinetCardsHtml','cabinetActionForm','openCabinetAction','cabinetPhotoFrameFields','cabinetPhotoTeamSize','renderOwnerCabinet','controlOrderSpecHtml','openOrderPhotoViewer','openPhotoControl','renderOwnerBrigadeControl','cabinetPhotoUniformHint','cabinetPhotoFramingHtml','cabinetPhotoFrameValid'}
+    rx=r"^((?:async )?function (\w+)\([^\n]*[\s\S]*?)(?=^(?:async )?function |^</script>|\Z)"
+    def twin(match):
+        part,name=match.group(1),match.group(2)
+        if name in names:
+            part=re.sub(r"([\w?.]+)\s*===\s*'gbu'",r"['gbu','cmu'].includes(\1)",part)
+            # Restore source titles after workflow condition broadening.
+            part=part.replace("['gbu','cmu'].includes(source)?'ГБУ'", "source==='gbu'?'ГБУ'")
+        return part
+    html=re.sub(rx,twin,html,flags=re.M)
+    # Remaining exact two-photo predicates inside callbacks / assigned functions.
+    for value in ('card.source','c.source','card?.source'):
+        for suffix in ('&&card.first_received','&&c.first_received',"?2:1",'?Number(!!c.second_received):0', '?[card.first_received,card.second_received]:[card.first_received]'):
+            html=html.replace(value+"==='gbu'"+suffix,"['gbu','cmu'].includes("+value+")"+suffix)
+    html=html.replace("if(source==='gbu')return category==='elite'?'Наденьте галстуки и перчатки.':'Наденьте повязки и значки ГБУ ⬛️.';", "if(source==='gbu')return category==='elite'?'Наденьте галстуки и перчатки.':'Наденьте повязки и значки ГБУ ⬛️.';")
+    html=html.replace("card?.source==='gbu'?[4,6].includes(teamSize())", "card?.source==='cmu'?[4,6,8].includes(teamSize()):card?.source==='gbu'?[4,6].includes(teamSize())")
+    html=html.replace("const privatePhotos=", "const privatePhotos=")
+    # CMU control is accessible alongside GBU, with independent counters.
+    marker='<button type="button" data-brigade-stage="done"'
+    cmu='<button type="button" data-brigade-stage="photo" data-brigade-photo-source="cmu" aria-pressed="${stage===\'photo\'&&source===\'cmu\'}"><b>${data.totals.cmu?.first_photos||0}/${data.totals.cmu?.orders||0} · ${data.totals.cmu?.second_photos||0}/${data.totals.cmu?.orders||0}</b><span>ЦМУ · 1 / 2 фото</span></button>'
+    html=html.replace(marker,cmu+marker,1)
+    html=html.replace('<div class="gbu-payroll-controls"><input id="gbuPayrollMonth"', '<button type="button" data-cmu-payroll>Зарплата ЦМУ</button><div class="gbu-payroll-controls"><input id="gbuPayrollMonth"',1)
+    html=html.replace('<div class="dispatch-tools"><button type="button" data-plan-agents>', '<div class="dispatch-tools"><button type="button" data-cmu-payroll>Зарплата ЦМУ</button><button type="button" data-plan-agents>',1)
+    return html.replace('</body>', '\n<style id="cmu-orders-style">\n.dispatch-columns{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:8px!important}\n.dispatch-columns::before{display:none!important}.dispatch-column+.dispatch-column{border-left:1px solid var(--line);padding-left:6px}\n.dispatch-column h3{flex-wrap:wrap;font-size:13px!important}.dispatch-column .dispatch-mini{overflow-wrap:anywhere}\n.dispatch-number-columns{grid-template-columns:repeat(3,minmax(0,1fr))!important}\n.cmu-payroll-totals{display:grid;gap:6px;padding:12px;border:1px solid var(--gold);border-radius:12px;margin:12px 0}\n@media(max-width:600px){.dispatch-column .dispatch-detailed{font-size:10px!important;padding:7px!important}.dispatch-column .dispatch-card-main{font-size:inherit!important}.dispatch-column .dispatch-card-agent,.dispatch-column .dispatch-card-phone,.dispatch-column .dispatch-card-route p{font-size:10px!important}.dispatch-column .dispatch-inline-people p{font-size:10px!important}.dispatch-column button{max-width:100%;font-size:10px!important}.dispatch-column .dispatch-card-times{display:block!important}.dispatch-column .dispatch-card-times span{display:block!important}.dispatch-column h3{font-size:11px!important}.dispatch-column .dispatch-card-title{padding-right:25px!important}.dispatch-column .dispatch-delete,.dispatch-column .dispatch-pair-corner{width:24px!important;min-width:24px!important;height:27px!important;font-size:10px!important}.dispatch-column .dispatch-mini h4{font-size:11px!important}}\n</style><script>\nasync function openCmuPayroll(month=state.selectedDate.slice(0,7),period=Number(state.selectedDate.slice(8,10))<=15?\'first\':\'second\'){\n if(state.bootstrap?.is_owner!==true)return;\n showModal(\'Зарплата ЦМУ\',`<button type="button" data-cmu-gbu>Зарплата ГБУ</button><label>Месяц<input type="month" data-cmu-month value="${esc(month)}"></label><div class="gbu-payroll-periods"><button type="button" data-cmu-period="first" aria-pressed="${period===\'first\'}">1–15</button><button type="button" data-cmu-period="second" aria-pressed="${period===\'second\'}">16–конец месяца</button></div><div id="cmuPayrollBody">Загрузка…</div>`);\n const body=qs(\'#cmuPayrollBody\');qs(\'[data-cmu-month]\').onchange=e=>openCmuPayroll(e.target.value,period);qsa(\'[data-cmu-period]\').forEach(b=>b.onclick=()=>openCmuPayroll(month,b.dataset.cmuPeriod));qs(\'[data-cmu-gbu]\').onclick=()=>openGbuPayroll(month,period);\n try{const response=await api(\'/api/cmu-staff-payroll?month=\'+encodeURIComponent(month));if(qs(\'#cmuPayrollBody\')!==body)return;\n const inPeriod=x=>period===\'first\'?Number(x.date.slice(8,10))<=15:Number(x.date.slice(8,10))>15;\n const orders=response.orders.filter(inPeriod),missing=response.missing.filter(inPeriod),salary=orders.reduce((s,o)=>s+o.salary,0),revenue=orders.reduce((s,o)=>s+o.revenue,0);\n const people=response.employees.map(p=>{const rows=p.orders.filter(inPeriod);return {...p,orders:rows,exits:rows.length,amount:rows.reduce((s,o)=>s+o.amount,0)}}).filter(p=>p.exits).sort((a,b)=>b.amount-a.amount||a.name.localeCompare(b.name,\'ru\'));\n body.innerHTML=`<div class="cmu-payroll-totals"><b>Зарплата: ${cabinetMoney(salary)} ₽</b><b>Приход: ${cabinetMoney(revenue)} ₽</b><b>Доход: ${cabinetMoney(revenue-salary)} ₽</b><small>Заказов: ${orders.length}. Машина отдельно не начисляется.</small></div>${missing.length?`<p class="attention">Состав не подтверждён: ${missing.length}. Зарплата и доход пока неполные.</p>`:\'\'}${people.map(p=>`<details class="group-block"><summary><b>${esc(p.name)}</b> · ${p.exits} вых. · ${cabinetMoney(p.amount)} ₽</summary>${p.orders.map(o=>`<p>${esc(fmtDate(o.date))} · ${esc(o.surname)} · ${esc({standard:\'Стандарт\',vip:\'ВИП\',elite:\'Элит\'}[o.category])} · ${cabinetMoney(o.amount)} ₽</p>`).join(\'\')}</details>`).join(\'\')||\'<p>Подтверждённых начислений пока нет.</p>\'}<details><summary>Заказы ЦМУ · ${orders.length}</summary>${orders.map(o=>`<p><b>${esc(fmtDate(o.date))} · ${esc(o.surname)}</b><br>${esc({standard:\'Стандарт\',vip:\'ВИП\',elite:\'Элит\'}[o.category]||\'Категория не выбрана\')} · ${o.team_size||\'—\'} чел. · ${cabinetMoney(o.revenue)} ₽${o.confirmed?\'\':\' · состав не подтверждён\'}</p>`).join(\'\')}</details>`;\n }catch(e){if(qs(\'#cmuPayrollBody\')===body)body.textContent=e.message}\n}\ndocument.addEventListener(\'click\',e=>{if(e.target.closest(\'[data-cmu-payroll]\')){e.preventDefault();openCmuPayroll()}});\n</script>\n'+'</body>',1)
+
+INLINE_INDEX_HTML = _cmu_orders_html(INLINE_INDEX_HTML)
+
+def _cmu_ui_finish(html):
+    html=html.replace("[['all','Все'],['private','Частные'],['gbu','ГБУ ⬛️']]", "[['all','Все'],['private','Частные'],['gbu','ГБУ ⬛️'],['cmu','ЦМУ']]")
+    html=html.replace("gbu:'Заказы ГБУ'}", "gbu:'Заказы ГБУ',cmu:'Заказы ЦМУ'}")
+    html=html.replace("card.source==='gbu'&&card.gbu_earning_detail", "['gbu','cmu'].includes(card.source)&&card.gbu_earning_detail")
+    html=html.replace("card.gbu_earning_detail.category==='elite'?'Элит':'Стандарт'", "({standard:'Стандарт',vip:'ВИП',elite:'Элит'}[card.gbu_earning_detail.category])")
+    html=html.replace("['gbu','cmu'].includes(card.source)?{standard:[4,6],elite:[4,6]}", "card.source==='cmu'?{standard:[4,6,8],vip:[4,6,8],elite:[4,6,8]}:card.source==='gbu'?{standard:[4,6],elite:[4,6]}")
+    html=html.replace("data.source==='gbu'?{standard:[4,6],elite:[4,6]}", "data.source==='cmu'?{standard:[4,6,8],vip:[4,6,8],elite:[4,6,8]}:data.source==='gbu'?{standard:[4,6],elite:[4,6]}")
+    html=html.replace("title=card.source==='gbu'?(card.first_received?", "title=['gbu','cmu'].includes(card.source)?(card.first_received?")
+    html=html.replace("title:c.source==='gbu'?(c.first_received?", "title:['gbu','cmu'].includes(c.source)?(c.first_received?")
+    html=html.replace('после всех первых фото ГБУ.', 'после всех первых фото этого типа заказов.')
+    html=html.replace('<button data-source="gbu">ГБУ</button>', '<button data-source="gbu">ГБУ</button><button data-source="cmu">ЦМУ</button>')
+    html=html.replace("gbu:'ГБУ',total:", "gbu:'ГБУ',cmu:'ЦМУ',total:")
+    html=html.replace("private:'Частные',gbu:'ГБУ'}", "private:'Частные',gbu:'ГБУ',cmu:'ЦМУ'}")
+    html=html.replace("private:'Частные',gbu:'ГБУ',all:","private:'Частные',gbu:'ГБУ',cmu:'ЦМУ',all:")
+    html=html.replace("if(card.source==='gbu'){\n   const row=order.querySelector('.bc-stage-photo');", "if(['gbu','cmu'].includes(card.source)){\n   const row=order.querySelector('.bc-stage-photo');")
+    html=html.replace("if(stage==='photo'&&card.source==='gbu')continue;", "if(stage==='photo'&&['gbu','cmu'].includes(card.source))continue;")
+    html=html.replace("${privateOrder?'Частный':'ГБУ'}", "${c.source==='cmu'?'ЦМУ':privateOrder?'Частный':'ГБУ'}")
+    return html
+
+INLINE_INDEX_HTML = _cmu_ui_finish(INLINE_INDEX_HTML)
+
+def _cmu_ui_counters_html(html):
+    start=html.index('function controlEveningPreparationHtml(data){')
+    end=html.index('\n</script>',start)
+    html=html[:start]+'''function controlEveningPreparationHtml(data){
+ const progress=data.order_completion,sources=['private','gbu','cmu'];
+ const values=Object.fromEntries(sources.map(source=>[source,progress?.sources?.[source]||{cards:data.totals?.[source]?.cards||0,expected:data.totals?.[source]?.orders||data.counts?.[source]||0,closed:0}]));
+ const cards=progress?.cards??sources.reduce((s,k)=>s+values[k].cards,0),expected=progress?.expected??sources.reduce((s,k)=>s+values[k].expected,0);
+ return `<section id="orderPreparation" aria-label="Закрытие заказов вечером"><h2>Закрытие заказов (вечером)</h2><button type="button" class="secondary" id="numberCardsBtn">📱 Номера в группе ${cards}/${expected} ›</button><div class="summary-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">${sources.map(source=>{const p=values[source];return `<div class="metric"><b>${{private:'Частные',gbu:'ГБУ',cmu:'ЦМУ'}[source]}</b><span>Номера ${p.cards}/${p.expected}</span><span>Закрыто ${p.closed}/${p.expected}</span></div>`}).join('')}</div></section>`;
+}'''+html[end:]
+    html=html.replace("+(Number(data.counts?.gbu)||0);", "+(Number(data.counts?.gbu)||0)+(Number(data.counts?.cmu)||0);")
+    html=html.replace("gbu:['standard:4','standard:6','elite:4','elite:6']};", "gbu:['standard:4','standard:6','elite:4','elite:6'],cmu:['standard','vip','elite'].flatMap(c=>[4,6,8].map(n=>c+':'+n))};")
+    html=html.replace("const columns=['private','gbu','total','staff_count'];", "const columns=['private','gbu','cmu','total','staff_count'];")
+    html=html.replace('<th>ГБУ<br><small>✍️</small></th><th>Всего', '<th>ГБУ<br><small>✍️</small></th><th>ЦМУ<br><small>✍️</small></th><th>Всего')
+    html=html.replace("${s.requested_staff_by_source?.private||0} / ${s.requested_staff_by_source?.gbu||0}", "${s.requested_staff_by_source?.private||0} / ${s.requested_staff_by_source?.gbu||0} / ${s.requested_staff_by_source?.cmu||0}")
+    html=html.replace('Частные / ГБУ</span>', 'Частные / ГБУ / ЦМУ</span>')
+    html=html.replace("const details=values.sources[key];total+=", "const details=values.sources[key]||{total:0,unallocated:0,counts:{}};total+=")
+    return html
+
+INLINE_INDEX_HTML = _cmu_ui_counters_html(INLINE_INDEX_HTML)
+
+def _cmu_allowance_labels_html(html):
+    return html.replace('Надбавка: сотрудники × 100 ₽ · автоматически', 'Надбавка: частные и ГБУ — 100 ₽, ЦМУ — 50 ₽ за человека · автоматически').replace('1 сотрудник = 100 ₽ · без выносов','Частные и ГБУ: 100 ₽ · ЦМУ: 50 ₽ за человека · без выносов')
+
+INLINE_INDEX_HTML = _cmu_allowance_labels_html(INLINE_INDEX_HTML)
+
+def _cmu_source_select_html(html):
+    for value in ('value','o.source'):
+        old='<option value="gbu" ${'+value+"==='gbu'?'selected':''}>ГБУ</option>"
+        new=old+'<option value="cmu" ${'+value+"==='cmu'?'selected':''}>ЦМУ</option>"
+        html=html.replace(old,new)
+    return html
+
+INLINE_INDEX_HTML = _cmu_source_select_html(INLINE_INDEX_HTML)
