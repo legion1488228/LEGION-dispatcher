@@ -24865,6 +24865,13 @@ def _order_comment_in_agent_row_html(html):
     end=html.index('\nasync function openDispatchCrew(',start)
     part=html[start:end]
     part=part.replace("  preference.value=order?.agent_contact_preference||'';", "  preference.value='';\n  preferenceLabel.hidden=true;\n  const orderComment=form.elements.notes;\n  if(!orderComment.value.trim()&&order?.agent_contact_preference)orderComment.value=order.agent_contact_preference;\n  const orderCommentLabel=orderComment.closest('label');\n  orderCommentLabel.style.gridColumn='auto';\n  organizationInput.closest('label').after(orderCommentLabel);")
+    # Do not rely on [hidden]: the editor's label {display:grid} rule overrides
+    # the browser's default hidden styling. Keep only a nonvisual legacy input
+    # so saving still clears the migrated contact preference.
+    part=part.replace("  const preferenceLabel=document.createElement('label');\n  preferenceLabel.textContent='Пожелания по связи';\n", '')
+    part=part.replace('  preferenceLabel.hidden=true;\n', '')
+    part=part.replace("  preference.placeholder='Например: писать в Telegram';\n  preferenceLabel.append(preference);\n  organizationInput.closest('label').after(preferenceLabel);", "  preference.type='hidden';\n  form.append(preference);")
+    part=part.replace('   preferenceLabel.after(directory);', '   orderCommentLabel.after(directory);')
     part=part.replace("    preference.value=item.comment||'';", "    if(!orderComment.value.trim())orderComment.value=item.comment||'';")
     part=part.replace('if(!alias||oldPhone.trim()&&oldName.trim())return;', 'if(!alias)return;\n   const oldComment=orderComment.value;')
     anchor="    phoneOptions.replaceChildren(...(result.phone_options||[]).map(value=>new Option(value,value)));"
