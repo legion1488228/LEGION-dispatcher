@@ -25012,3 +25012,8 @@ def _uppercase_private_control_labels_html(html):
     return html
 
 INLINE_INDEX_HTML = _uppercase_private_control_labels_html(INLINE_INDEX_HTML)
+
+# Uppercase only the private source label in each Control order card.
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>',r'''<style id="private-control-badge-uppercase">
+#ownerBrigadeControlContent .bc-kind-private>span:first-child{text-transform:uppercase}
+</style></body>''',1)
