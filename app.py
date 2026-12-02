@@ -25003,3 +25003,12 @@ INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>',r'''<style id="control-s
 #ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=private][aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--control-private-accent)}
 #ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=gbu][aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--control-gbu-accent)}
 </style></body>''',1)
+
+
+def _uppercase_private_control_labels_html(html):
+    # Match the two exact labels; leave employee badges and other pages intact.
+    html=html.replace('<span>Фото · частные</span>', '<span>Фото · ЧАСТНЫЕ</span>',1)
+    html=html.replace("[['all','Все'],['private','Частные'],['gbu','ГБУ ⬛️'],['cmu','ЦМУ']]", "[['all','Все'],['private','ЧАСТНЫЕ'],['gbu','ГБУ ⬛️'],['cmu','ЦМУ']]",1)
+    return html
+
+INLINE_INDEX_HTML = _uppercase_private_control_labels_html(INLINE_INDEX_HTML)
