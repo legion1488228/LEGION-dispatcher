@@ -24970,3 +24970,36 @@ function dispatchChoosePairCrew(from,to){
 </script></body>""",1)
 
 INLINE_INDEX_HTML = _carryout_pair_selection_html(INLINE_INDEX_HTML)
+
+
+def _cmu_control_color_html(html):
+    html=html.replace("bc-kind-${['gbu','cmu'].includes(card.source)?'gbu':'private'}", "bc-kind-${card.source==='cmu'?'cmu':card.source==='gbu'?'gbu':'private'}",1)
+    return html.replace('</body>',r'''<style id="cmu-control-color">
+#ownerBrigadeControlContent{--cmu-accent:#447dab;--cmu-tint:rgba(68,125,171,.13)}
+#ownerBrigadeControlContent .bc-kind-cmu>span:first-child{color:var(--cmu-accent);background:var(--cmu-tint)}
+#ownerBrigadeControlContent .bc-kind-cmu>.bc-order-spec{color:var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=cmu]{color:var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=cmu][aria-pressed=true]{background:var(--cmu-tint);box-shadow:inset 0 0 0 1px var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu]{border-color:var(--cmu-accent);background:var(--cmu-tint)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu] .bc-gbu-photo-title,
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu] .bc-gbu-photo-stats b{color:var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu][aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--cmu-accent)}
+</style></body>''',1)
+
+INLINE_INDEX_HTML = _cmu_control_color_html(INLINE_INDEX_HTML)
+
+# Use the same distinct source colors for photo counters, filters and card badges.
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>',r'''<style id="control-source-palette">
+#ownerBrigadeControlContent{--cmu-accent:#3546c4;--cmu-tint:rgba(70,80,220,.15);--control-private-accent:#23734d;--control-private-tint:rgba(35,135,75,.12);--control-gbu-accent:#946c22;--control-gbu-tint:rgba(190,145,45,.16)}
+#ownerBrigadeControlContent .bc-kind-private>span:first-child{color:var(--control-private-accent);background:var(--control-private-tint)}
+#ownerBrigadeControlContent .bc-kind-private>.bc-order-spec{color:var(--control-private-accent)}
+#ownerBrigadeControlContent .bc-kind-gbu>span:first-child{color:var(--control-gbu-accent);background:var(--control-gbu-tint)}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=private]{color:var(--control-private-accent)}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=private][aria-pressed=true]{background:var(--control-private-tint)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=private]{color:var(--control-private-accent);background:var(--control-private-tint);border-color:var(--control-private-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=gbu]{color:var(--control-gbu-accent);background:var(--control-gbu-tint);border-color:var(--control-gbu-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=private] :is(b,small),
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=gbu] :is(b,small,.bc-gbu-photo-title){color:inherit}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=private][aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--control-private-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=gbu][aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--control-gbu-accent)}
+</style></body>''',1)
