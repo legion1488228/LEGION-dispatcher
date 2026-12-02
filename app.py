@@ -14687,7 +14687,14 @@ def private_agent_phone_endpoint(name: str, phone: str = '', db: Session = Depen
     dispatch_guard(db,user)
     if len(name)>200:raise HTTPException(422,'Слишком длинное имя агента')
     agent_name, found_phone=dispatch_private_agent_contact(db,name,'',phone)
-    return JSONResponse({'phone':found_phone, 'agent_name':agent_name,
+    comment=''
+    if _is_owner(db,user.id):
+        contacts=json.loads(dispatch_private_agents(db,user).body)['items']
+        selected_phone=private_agent_phone_number(phone or found_phone)
+        matches=[item for item in contacts if private_agent_phone_key(item['organization'])==private_agent_phone_key(name)
+            and (not selected_phone or item['phone']==selected_phone)]
+        if len(matches)==1:comment=matches[0].get('comment','')
+    return JSONResponse({'phone':found_phone, 'agent_name':agent_name,'comment':comment,
         'phone_options':private_agent_phone_candidates(db,name) if not found_phone else []},headers={'Cache-Control':'private, no-store'})
 
 
@@ -24851,3 +24858,18 @@ openDispatchEditor=async function(order,...args){
     return html.replace('</body>',extra+'</body>',1)
 
 INLINE_INDEX_HTML = _cmu_source_transfer_html(INLINE_INDEX_HTML)
+
+
+def _order_comment_in_agent_row_html(html):
+    start=html.index('async function openDispatchEditor(')
+    end=html.index('\nasync function openDispatchCrew(',start)
+    part=html[start:end]
+    part=part.replace("  preference.value=order?.agent_contact_preference||'';", "  preference.value='';\n  preferenceLabel.hidden=true;\n  const orderComment=form.elements.notes;\n  if(!orderComment.value.trim()&&order?.agent_contact_preference)orderComment.value=order.agent_contact_preference;\n  const orderCommentLabel=orderComment.closest('label');\n  orderCommentLabel.style.gridColumn='auto';\n  organizationInput.closest('label').after(orderCommentLabel);")
+    part=part.replace("    preference.value=item.comment||'';", "    if(!orderComment.value.trim())orderComment.value=item.comment||'';")
+    part=part.replace('if(!alias||oldPhone.trim()&&oldName.trim())return;', 'if(!alias)return;\n   const oldComment=orderComment.value;')
+    anchor="    phoneOptions.replaceChildren(...(result.phone_options||[]).map(value=>new Option(value,value)));"
+    part=part.replace(anchor,anchor+"\n    if(orderComment.value===oldComment&&!oldComment.trim()&&result.comment)orderComment.value=result.comment;",1)
+    html=html[:start]+part+html[end:]
+    return html
+
+INLINE_INDEX_HTML = _order_comment_in_agent_row_html(INLINE_INDEX_HTML)
