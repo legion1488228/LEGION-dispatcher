@@ -14093,6 +14093,7 @@ class DispatchRevision(BaseModel):
 class DispatchPairInput(DispatchRevision):
     partner_id: StrictInt | None = Field(default=None, ge=1)
     partner_revision: StrictStr | None = None
+    selected_employee_ids: list[StrictInt] | None = Field(default=None, max_length=10)
 
 
 class DispatchGbuImportItem(GbuDraft):
@@ -14889,7 +14890,7 @@ def dispatch_update(order_id: int, data: DispatchPlanInput, db: Session = Depend
     old_deceased_name = str(order.deceased_name or '')
     surname_card = dispatch_match_card(db, order) if old_deceased_name != str(data.deceased_name or '').strip() else None
     missing = dispatch_validate_plan(data)
-    if dispatch_pair_partner(db, order) and (missing or data.team_size != order.team_size or data.category == 'carryout'):
+    if dispatch_pair_partner(db, order) and (missing or data.team_size != order.team_size ):
         raise HTTPException(409, 'Сначала разъедините заказы перед изменением количества или сохранением черновика')
     if missing and (dispatch_assignments(db, order) or _order_external_member_count(order, db)):
         raise HTTPException(409, 'Сначала снимите состав перед сохранением неполного заказа')
@@ -15017,7 +15018,7 @@ async def dispatch_pair_order(order_id: int, data: DispatchPairInput, db: Sessio
     if existing or dispatch_pair_partner(db, partner):
         raise HTTPException(409, 'Заказ уже сдвоен. Сначала разъедините прежнюю пару.')
     for item in (order, partner):
-        if item.status == 'draft' or item.category not in ('standard','vip','elite') or item.team_size <= 0:
+        if item.status == 'draft' or item.category not in ('standard','vip','elite','carryout') or item.team_size <= 0:
             raise HTTPException(409, 'Перед сдвоением заполните категорию, количество, фамилию и время обоих заказов')
     first=dispatch_assignments(db,order)
     other=dispatch_assignments(db,partner)
@@ -15026,11 +15027,28 @@ async def dispatch_pair_order(order_id: int, data: DispatchPairInput, db: Sessio
         rows=dispatch_assignments(db,copy_source)
         leader=next((row.employee_id for row in rows if row.role=='brigadier'),None)
         if leader is None: raise HTTPException(409,'В исходном составе не назначен бригадир')
+        source_ids=[row.employee_id for row in rows]
+        external_count=_order_external_member_count(copy_source,db)
+        if data.selected_employee_ids is not None:
+            chosen=data.selected_employee_ids
+            if (len(chosen)!=copy_target.team_size or len(set(chosen))!=len(chosen)
+                    or not set(chosen)<=set(source_ids)
+                    or (copy_target.category!='carryout' and leader not in chosen)):
+                raise HTTPException(422,'Выберите нужное количество сотрудников из исходного состава')
+            if leader not in chosen:
+                # Carryout can be done by members without the original leader.
+                # The first selected Telegram user handles this order's receipt.
+                leader=next((pid for pid in chosen if (db.get(Employee,pid) and db.get(Employee,pid).tg_id)),None)
+                if leader is None:
+                    raise HTTPException(409,'У выбранных сотрудников нет Telegram ID для получения заказа')
+            source_ids=chosen;external_count=0
+        elif len(source_ids)+external_count>copy_target.team_size:
+            raise HTTPException(409,'Выберите сотрудников для меньшего заказа из исходного состава')
         copied=DispatchCrewInput(revision=dispatch_order_data(db,copy_target,0)['revision'],
-            brigadier_id=leader,member_ids=[row.employee_id for row in rows if row.employee_id!=leader],
-            second_order_employee_ids=[row.employee_id for row in rows],
-            external_member_count=_order_external_member_count(copy_source,db),allow_partial=True)
-        await _dispatch_set_crew(copy_target.id,copied,db,user,commit=False)
+            brigadier_id=leader,member_ids=[pid for pid in source_ids if pid!=leader],
+            second_order_employee_ids=source_ids,
+            external_member_count=external_count,allow_partial=True)
+        await _dispatch_set_crew(copy_target.id,copied,db,user,commit=False,allow_carryout_member_leader=True)
     used_colors = set(dispatch_pair_colors(db, dispatch_rows(db, order.work_date)).values())
     color = 0
     while color in used_colors: color += 1
@@ -15040,7 +15058,7 @@ async def dispatch_pair_order(order_id: int, data: DispatchPairInput, db: Sessio
     return {'ok':True}
 
 
-async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session, user: TelegramUser, commit=True):
+async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session, user: TelegramUser, commit=True,allow_carryout_member_leader=False):
     dispatch_guard(db,user)
     order=db.get(Order,order_id)
     if not order: raise HTTPException(404,'Заказ не найден')
@@ -15067,7 +15085,7 @@ async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session
     eligible_ids=set(db.scalars(select(Employee.id).where(Employee.id.in_(ids),
         Employee.active.is_(True),_visible_employee())))
     if len(people)!=len(ids) or (data.brigadier_id not in previous_leaders and (
-            data.brigadier_id not in eligible_ids or profiles[data.brigadier_id].group_code!='brigadier'
+            data.brigadier_id not in eligible_ids or (profiles[data.brigadier_id].group_code!='brigadier' and not (order.category=='carryout' and allow_carryout_member_leader))
             or not profiles[data.brigadier_id].tg_id)):
         raise HTTPException(409,'Проверьте бригадира, его Telegram ID и сотрудников')
     partner = dispatch_pair_partner(db, order)
@@ -24909,3 +24927,46 @@ def _cabinet_photo_size_validation_html(html):
 
 
 INLINE_INDEX_HTML = _cabinet_photo_size_validation_html(INLINE_INDEX_HTML)
+
+
+
+def _carryout_pair_selection_html(html):
+    html=html.replace("o.approved||o.category==='carryout'?'disabled':''", "o.approved?'disabled':''")
+    html=html.replace("&&!target.paired_order_id&&target.category!=='carryout'", "&&!target.paired_order_id")
+    html=html.replace("||order.approved||order.category==='carryout'", "||order.approved")
+    anchor=" mode.busy=true;mode.error='';dispatchRenderPairMode();\n try{\n  await api('/api/dispatch-board/orders/'+source.id+'/pair'"
+    replacement=""" let chosen=null;
+ if(targetId!==null){
+  const people=o=>[o.brigadier,...(o.members||[])].filter(Boolean);
+  const a=people(source),b=people(target);
+  const from=a.length&&!b.length?source:b.length&&!a.length?target:null;
+  const to=from?.id===source.id?target:source;
+  if(from&&people(from).length+Number(from.external_member_count||0)>to.team_size){
+   chosen=await dispatchChoosePairCrew(from,to);
+   if(!chosen||dispatchPairMode!==mode)return;
+  }
+ }
+ mode.busy=true;mode.error='';dispatchRenderPairMode();
+ try{
+  await api('/api/dispatch-board/orders/'+source.id+'/pair'"""
+    html=html.replace(anchor,replacement,1)
+    html=html.replace('partner_id:targetId,partner_revision:target.revision}', 'partner_id:targetId,partner_revision:target.revision,selected_employee_ids:chosen}',1)
+    return html.replace('</body>',r"""<script>
+function dispatchChoosePairCrew(from,to){
+ return new Promise(resolve=>{
+  const people=[from.brigadier,...(from.members||[])].filter(Boolean);
+  const leader=from.brigadier?.id,freeChoice=to.category==='carryout',selected=new Set(!freeChoice&&leader?[leader]:[]);
+  const dialog=document.createElement('dialog');dialog.className='dispatch-spec-dialog';
+  dialog.innerHTML=`<h3>Состав для заказа №${to.number}</h3><p>Выберите ${to.team_size} чел. из состава заказа №${from.number}. ${freeChoice?'Можно выбрать любых сотрудников.':'Бригадир сохраняется.'}</p>${people.map(p=>`<label><input type="checkbox" value="${p.id}" ${!freeChoice&&p.id===leader?'checked disabled':''}>${esc(dispatchPerson(p))}${p.id===leader?' — бригадир':''}</label>`).join('')}<p data-count></p><p data-error role="status"></p><button type="button" data-cancel>Отмена</button> <button type="button" class="primary" data-save>Сдвоить</button>`;
+  document.body.append(dialog);
+  let done=false;const finish=value=>{if(done)return;done=true;dialog.remove();resolve(value)};
+  const update=()=>{qs('[data-count]',dialog).textContent='Выбрано '+selected.size+'/'+to.team_size;qs('[data-save]',dialog).disabled=selected.size!==to.team_size||(!freeChoice&&!selected.has(leader));qsa('input',dialog).forEach(box=>box.disabled=(!freeChoice&&Number(box.value)===leader)||(!box.checked&&selected.size>=to.team_size))};
+  qsa('input',dialog).forEach(box=>box.onchange=()=>{box.checked?selected.add(Number(box.value)):selected.delete(Number(box.value));update()});
+  qs('[data-cancel]',dialog).onclick=()=>finish(null);dialog.oncancel=e=>{e.preventDefault();finish(null)};
+  qs('[data-save]',dialog).onclick=()=>{if(selected.size===to.team_size&&(freeChoice||selected.has(leader)))finish([...selected])};
+  update();dialog.showModal();
+ });
+}
+</script></body>""",1)
+
+INLINE_INDEX_HTML = _carryout_pair_selection_html(INLINE_INDEX_HTML)
