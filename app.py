@@ -24970,3 +24970,20 @@ function dispatchChoosePairCrew(from,to){
 </script></body>""",1)
 
 INLINE_INDEX_HTML = _carryout_pair_selection_html(INLINE_INDEX_HTML)
+
+
+def _cmu_control_color_html(html):
+    html=html.replace("bc-kind-${['gbu','cmu'].includes(card.source)?'gbu':'private'}", "bc-kind-${card.source==='cmu'?'cmu':card.source==='gbu'?'gbu':'private'}",1)
+    return html.replace('</body>',r'''<style id="cmu-control-color">
+#ownerBrigadeControlContent{--cmu-accent:#447dab;--cmu-tint:rgba(68,125,171,.13)}
+#ownerBrigadeControlContent .bc-kind-cmu>span:first-child{color:var(--cmu-accent);background:var(--cmu-tint)}
+#ownerBrigadeControlContent .bc-kind-cmu>.bc-order-spec{color:var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=cmu]{color:var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-sources button[data-brigade-source=cmu][aria-pressed=true]{background:var(--cmu-tint);box-shadow:inset 0 0 0 1px var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu]{border-color:var(--cmu-accent);background:var(--cmu-tint)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu] .bc-gbu-photo-title,
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu] .bc-gbu-photo-stats b{color:var(--cmu-accent)}
+#ownerBrigadeControlContent .bc-counters button[data-brigade-photo-source=cmu][aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--cmu-accent)}
+</style></body>''',1)
+
+INLINE_INDEX_HTML = _cmu_control_color_html(INLINE_INDEX_HTML)
