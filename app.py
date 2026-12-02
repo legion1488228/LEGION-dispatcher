@@ -24544,7 +24544,7 @@ function dispatchSingleSendButtonHtml(o){
 }'''+html[end:]
     # Put the compact action with the existing trash and pairing actions.
     html=html.replace('${dispatchDeleteButton(o)}<button type="button" class="dispatch-pair-corner',
-        '${dispatchDeleteButton(o)}${dispatchSingleSendButtonHtml(o)}<button type="button" class="dispatch-pair-corner',1)
+        '${dispatchDeleteButton(o)}<button type="button" class="dispatch-pair-corner',1)
     html=html.replace("button.textContent='Повторить отправку заказа';", "button.textContent='🛫';button.title='Повторить отправку заказа';")
     css=r'''<style id="dispatch-compact-single-send-style">
 #dispatchActionsView .dispatch-mini .dispatch-send-corner[data-plan-send-single]{position:absolute;right:5px;top:83px;z-index:2;display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:34px;max-width:34px;min-width:34px;height:34px;min-height:34px;margin:0;padding:0;border:1px solid var(--gold);border-radius:8px;background:var(--panel);color:var(--gold);font-size:19px;line-height:1;white-space:nowrap;touch-action:manipulation}
