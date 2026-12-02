@@ -24873,3 +24873,32 @@ def _order_comment_in_agent_row_html(html):
     return html
 
 INLINE_INDEX_HTML = _order_comment_in_agent_row_html(INLINE_INDEX_HTML)
+
+
+def _cabinet_photo_size_validation_html(html):
+    # The dispatcher allows private crews of 2–10, including VIP and Elite.
+    # Keep the independent GBU/CMU presets and the carryout restriction.
+    html = html.replace(
+        "(card?.order_spec?.category==='carryout'?[2,3,4]:[3,4,5,6]).includes(teamSize())",
+        "(card?.order_spec?.category==='carryout'?[2,3,4]:[2,3,4,5,6,7,8,9,10]).includes(teamSize())",
+        1,
+    )
+    html = html.replace(
+        "if(!teamValid()){form.querySelector('#cabinetActionStatus').textContent='Диспетчер ещё не указал состав заказа ГБУ';return}",
+        "if(!teamValid()){form.querySelector('#cabinetActionStatus').textContent='Не удалось определить количество сотрудников для фото. Откройте заказ заново; если ошибка повторится, попросите диспетчера проверить количество людей в заказе.';return}",
+        1,
+    )
+    html = html.replace(
+        'guides.innerHTML=cabinetPhotoGuideMarkup(cropBox(),teamSize()>=5?6:4);',
+        'guides.innerHTML=teamValid()?cabinetPhotoGuideMarkup(cropBox(),teamSize()):\'\';',
+        1,
+    )
+    html = html.replace(
+        'const height=box.h*.90,scale=height/360,width=100*scale,gap=(box.w-count*width)/(count+1);',
+        'const scale=Math.min(box.h*.90/360,box.w/(count*100+(count+1)*12)),height=scale*360,width=100*scale,gap=(box.w-count*width)/(count+1);',
+        1,
+    )
+    return html
+
+
+INLINE_INDEX_HTML = _cabinet_photo_size_validation_html(INLINE_INDEX_HTML)
