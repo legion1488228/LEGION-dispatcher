@@ -25104,3 +25104,15 @@ document.addEventListener('keydown',event=>{
 </script></body>""",1)
 
 INLINE_INDEX_HTML = _compact_vlad_breakdown_html(INLINE_INDEX_HTML)
+
+# Size the allowance dialog to its contents instead of the available viewport.
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>',r'''<style id="vlad-breakdown-fit-content">
+dialog.vlad-breakdown-dialog[open]{position:fixed!important;inset:auto!important;left:50%!important;top:50%!important;right:auto!important;bottom:auto!important;transform:translate(-50%,-50%)!important;margin:0!important;display:block!important;box-sizing:border-box;width:min(340px,calc(100vw - 32px))!important;height:fit-content!important;block-size:fit-content!important;min-height:0!important;min-block-size:0!important;max-height:calc(100dvh - 40px)!important;overflow:auto;padding:10px 12px!important}
+dialog.vlad-breakdown-dialog[open] [data-breakdown-body]{display:block!important;flex:none!important;height:auto!important;min-height:0!important;margin:0!important;padding:0!important}
+dialog.vlad-breakdown-dialog[open] header{margin:0 0 7px!important;align-items:flex-start}
+dialog.vlad-breakdown-dialog[open] h3{font-size:16px!important;line-height:1.2!important}
+dialog.vlad-breakdown-dialog[open] table{font-size:16px!important;line-height:1.2!important;margin:0!important}
+dialog.vlad-breakdown-dialog[open] td,dialog.vlad-breakdown-dialog[open] th{padding:5px 2px!important}
+dialog.vlad-breakdown-dialog[open] p{font-size:18px!important;margin:7px 0!important}
+dialog.vlad-breakdown-dialog[open] [data-breakdown-body]>:last-child{margin-bottom:0!important}
+</style></body>''',1)
