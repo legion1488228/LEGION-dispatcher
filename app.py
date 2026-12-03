@@ -25194,3 +25194,29 @@ function payrollMoveMonthsToHeader(monthRow){
 </script></body>""",1)
 
 INLINE_INDEX_HTML = _payroll_months_in_header_html(INLINE_INDEX_HTML)
+
+
+def _cmu_payroll_photo_confirmation_html(html):
+    start=html.index('async function openPayrollOrderViewer(')
+    end=html.index('\n}',start)+2
+    part=html[start:end]
+    part=part.replace('context={orders:[],cards:new Map(),busy:false,trigger};', "context={orders:[],cards:new Map(),busy:false,trigger,source:order.source||'gbu'};",1)
+    part=part.replace('if(live())openGbuPayroll(month,period)', "if(live()){if(context.source==='cmu')openCmuPayroll(month,period);else openGbuPayroll(month,period)}",1)
+    html=html[:start]+part+html[end:]
+    start=html.index('openCmuPayroll=async function(')
+    end=html.index('\n};',start)+3
+    part=html[start:end]
+    part=part.replace('const data=gbuPayrollForPeriod(response,month,period);', "const data=gbuPayrollForPeriod(response,month,period);\n  data.orders.forEach(order=>order.source='cmu');\n  body._payrollMissingOrders=data.orders.filter(order=>!order.confirmed);",1)
+    old="""  qsa('[data-cmu-confirm]',body).forEach(button=>button.onclick=async()=>{
+   const order=data.orders.find(o=>String(o.order_id)===button.dataset.cmuConfirm);button.disabled=true;
+   try{await api('/api/dispatch-board/orders/'+order.order_id+'/approve',{method:'POST',body:JSON.stringify({revision:order.revision})});if(active())openCmuPayroll(month,period)}catch(error){if(active()){toast(error.message);button.disabled=false}}
+  });"""
+    new="""  qsa('[data-cmu-confirm]',body).forEach(button=>button.onclick=()=>{
+   const order=body._payrollMissingOrders.find(o=>String(o.order_id)===button.dataset.cmuConfirm);
+   if(order)openPayrollOrderViewer(order,button,body,month,period);
+  });"""
+    if old not in part:raise RuntimeError('CMU direct approval binding not found')
+    part=part.replace(old,new,1)
+    return html[:start]+part+html[end:]
+
+INLINE_INDEX_HTML = _cmu_payroll_photo_confirmation_html(INLINE_INDEX_HTML)
