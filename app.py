@@ -24348,7 +24348,7 @@ def cmu_approve_order(order, data, db, user):
     detail=_order_dict(order,db)
     if not detail['composition_complete']: raise HTTPException(409,'Состав не назначен полностью')
     if order.category not in {'standard','vip','elite'}:
-        raise HTTPException(409,'В ЦМУ только Стандарт и Элит. Исправьте категорию заказа перед подтверждением')
+        raise HTTPException(409,'В ЦМУ доступны Стандарт, Вип и Элит. Исправьте категорию заказа перед подтверждением')
     key=f'card:{card.chat_id}:{card.message_id}'
     if db.get(CmuPayrollRoster,key):
         raise HTTPException(409,'Этот заказ уже есть в зарплате. Проверьте ранее подтверждённый состав')
@@ -24389,6 +24389,7 @@ def cmu_staff_payroll(month: str, db: Session=Depends(get_db), user: TelegramUse
         record=db.get(CmuPayrollRoster,f'card:{card.chat_id}:{card.message_id}') if card else None
         item={'order_id':order.id,'card_id':card.id if card else None,'date':order.work_date.isoformat(),
             'surname':order.deceased_name,'category':order.category,'team_size':order.team_size,
+            'revision':dispatch_order_data(db,order,0)['revision'],
             'revenue':CMU_CLIENT_RATES.get(order.category,{}).get(order.team_size,0),'salary':0,'crew':[], 'confirmed':bool(record)}
         if record:
             saved=json.loads(record.payload);crew=list(saved['crew'])
@@ -24398,7 +24399,7 @@ def cmu_staff_payroll(month: str, db: Session=Depends(get_db), user: TelegramUse
             for member in crew:
                 person=people.setdefault(member['id'],{'id':member['id'],'name':member['name'],'amount':0,'exits':0,'orders':[]})
                 person['amount']+=member['amount'];person['exits']+=1
-                person['orders'].append({'date':item['date'],'surname':item['surname'],'category':item['category'],'amount':member['amount'],'role':member['role']})
+                person['orders'].append({'date':item['date'],'surname':item['surname'],'category':item['category'],'amount':member['amount'],'role':member['role'],'card_id':item['card_id']})
         else: missing.append({'date':item['date'],'surname':item['surname']})
         item['income']=item['revenue']-item['salary'];orders.append(item)
     return JSONResponse({'month':month,'orders':orders,'employees':sorted(people.values(),key=lambda x:(-x['amount'],x['name'])),
@@ -25116,3 +25117,56 @@ dialog.vlad-breakdown-dialog[open] td,dialog.vlad-breakdown-dialog[open] th{padd
 dialog.vlad-breakdown-dialog[open] p{font-size:18px!important;margin:7px 0!important}
 dialog.vlad-breakdown-dialog[open] [data-breakdown-body]>:last-child{margin-bottom:0!important}
 </style></body>''',1)
+
+
+
+def _unified_gbu_cmu_payroll_html(html):
+    start=html.index('async function openGbuPayroll(')
+    end=html.index('async function openGbuPayrollRoster(',start)
+    part=html[start:end]
+    part=part.replace('<button type="button" data-cmu-payroll>Зарплата ЦМУ</button>', '',1)
+    anchor='<div class="gbu-payroll-periods" role="group" aria-label="Период начислений">'
+    tabs='<div class="payroll-source-tabs" role="group" aria-label="Источник заказов"><button type="button" data-payroll-source="gbu" aria-pressed="true">ГБУ</button><button type="button" data-payroll-source="cmu" aria-pressed="false">ЦМУ</button></div>'
+    part=part.replace(anchor,tabs+anchor,1)
+    part=part.replace(" bindGbuPayrollDateButtons(body,month,period);", " bindGbuPayrollDateButtons(body,month,period);\n qs('[data-payroll-source=cmu]').onclick=()=>openCmuPayroll(month,period);",1)
+    html=html[:start]+part+html[end:]
+    start=html.index('function bindGbuPayrollDateButtons(')
+    end=html.index('\n</script>',start)
+    date_picker=html[start:end].replace('bindGbuPayrollDateButtons','bindCmuPayrollDateButtons').replace('openGbuPayroll(next,period)','openCmuPayroll(next,period)').replace('Выбрать год зарплаты ГБУ','Выбрать год зарплаты ЦМУ')
+    return html.replace('</body>', '<script>'+date_picker+'</script>'+r"""
+<style id="unified-payroll-source-tabs">
+#modal:has(.payroll-source-tabs) .gbu-payroll-controls{display:flex;flex-direction:column;gap:8px}
+#modal .payroll-source-tabs,#modal .payroll-source-tabs+.gbu-payroll-periods{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0}
+.payroll-source-tabs button{min-height:36px;font-weight:700;color:var(--gold)}
+.payroll-source-tabs button[aria-pressed=true]{background:var(--gold);color:#302918}
+.payroll-source-tabs button[data-payroll-source=cmu]{color:#3546c4}
+.payroll-source-tabs button[data-payroll-source=cmu][aria-pressed=true]{background:#e2e4fa;color:#3546c4;border-color:#3546c4}
+</style><script>
+openCmuPayroll=async function(month=state.selectedDate.slice(0,7),period=Number(state.selectedDate.slice(8,10))<=15?'first':'second'){
+ if(state.bootstrap?.is_owner!==true)return;
+ showModal('Зарплата ЦМУ',`<div class="gbu-payroll-controls"><input id="gbuPayrollMonth" type="hidden" value="${esc(month)}"><div id="gbuPayrollMonthRow" class="gbu-payroll-date-picker" data-mode="month" role="group" aria-label="Выбрать месяц зарплаты ЦМУ"></div><div id="gbuPayrollDatePicker" class="gbu-payroll-date-picker" hidden></div><div class="payroll-source-tabs" role="group" aria-label="Источник заказов"><button type="button" data-payroll-source="gbu" aria-pressed="false">ГБУ</button><button type="button" data-payroll-source="cmu" aria-pressed="true">ЦМУ</button></div><div class="gbu-payroll-periods" role="group" aria-label="Период начислений"><button type="button" data-payroll-period="first" aria-pressed="${period==='first'}">1–15</button><button type="button" data-payroll-period="second" aria-pressed="${period==='second'}">16–конец месяца</button></div></div><div id="gbuPayrollBody">Загрузка…</div>`);
+ const body=qs('#gbuPayrollBody'),active=()=>qs('#gbuPayrollBody')===body&&!qs('#modal').classList.contains('hidden');
+ bindCmuPayrollDateButtons(body,month,period);
+ qs('[data-payroll-source=gbu]').onclick=()=>openGbuPayroll(month,period);
+ qsa('[data-payroll-period]').forEach(button=>button.onclick=()=>openCmuPayroll(month,button.dataset.payrollPeriod));
+ try{
+  const response=await api('/api/cmu-staff-payroll?month='+encodeURIComponent(month));if(!active())return;
+  const data=gbuPayrollForPeriod(response,month,period);
+  const revenue=data.orders.reduce((sum,o)=>sum+Number(o.revenue||0),0);
+  body.innerHTML=`${data.missing.length?`<h4>Укажите состав · ${data.missing.length}</h4><div class="list">${data.orders.filter(o=>!o.confirmed).map(o=>`<button type="button" class="secondary" data-cmu-confirm="${o.order_id}">${esc(fmtDate(o.date))} · ${esc(o.surname)}</button>`).join('')}</div>`:''}<div class="gbu-payroll-total-row"><div class="gbu-financial-totals"><h3>Зарплата: ${cabinetMoney(data.total)} ₽</h3><h3>Приход: ${cabinetMoney(revenue)} ₽</h3><h3>Доход: ${cabinetMoney(revenue-data.total)} ₽</h3></div><button type="button" class="secondary" data-cmu-orders>Зак. · ${data.orders.length} ▾</button></div>${gbuPayrollGroupsHtml(data)}`;
+  qs('[data-cmu-orders]',body).onclick=()=>{
+   const report=openGbuPayrollReport('Заказы ЦМУ',data.orders.map(o=>`<p><b>${esc(fmtDate(o.date))} · ${esc(o.surname)}</b><br>${esc({standard:'Стандарт',vip:'Вип',elite:'Элит'}[o.category]||'—')} · ${o.team_size||'—'} чел. · ${cabinetMoney(o.revenue)} ₽</p>`).join('')||'<p>Заказов нет</p>');
+  };
+  qsa('[data-payroll-person]',body).forEach(button=>button.onclick=()=>{
+   const employee=data.employees.find(p=>String(p.id)===button.dataset.payrollPerson);if(!employee)return;
+   const report=openGbuPayrollReport('Отчёт сотрудника · ЦМУ',`<div class="gbu-payroll-person-report"><h3>${esc(employee.name)}</h3><h4>Выходы: ${employee.exits} · ЗП: ${cabinetMoney(employee.amount)} ₽</h4>${['brigadier','member'].map(role=>{const rows=employee.orders.filter(o=>o.role===role);return rows.length?`<section><h4>${role==='brigadier'?'Бригадир':'Грузчик'} · ${rows.length}</h4>${['standard','vip','elite'].map(category=>{const shifts=rows.filter(o=>o.category===category);return shifts.length?`<h4>${{standard:'Стандарт',vip:'Вип',elite:'Элит'}[category]} · ${shifts.length} · ${cabinetMoney(shifts.reduce((s,o)=>s+o.amount,0))} ₽</h4>${shifts.map(o=>`<div class="gbu-payroll-report-order"><span>${esc(fmtDate(o.date))} · ${esc(o.surname)}</span><b>${cabinetMoney(o.amount)} ₽</b></div>`).join('')}`:''}).join('')}</section>`:''}).join('')}</div>`);
+  });
+  qsa('[data-cmu-confirm]',body).forEach(button=>button.onclick=async()=>{
+   const order=data.orders.find(o=>String(o.order_id)===button.dataset.cmuConfirm);button.disabled=true;
+   try{await api('/api/dispatch-board/orders/'+order.order_id+'/approve',{method:'POST',body:JSON.stringify({revision:order.revision})});if(active())openCmuPayroll(month,period)}catch(error){if(active()){toast(error.message);button.disabled=false}}
+  });
+ }catch(error){if(active())body.textContent=error.message}
+};
+</script>"""+'</body>',1)
+
+INLINE_INDEX_HTML = _unified_gbu_cmu_payroll_html(INLINE_INDEX_HTML)
