@@ -25220,3 +25220,40 @@ def _cmu_payroll_photo_confirmation_html(html):
     return html[:start]+part+html[end:]
 
 INLINE_INDEX_HTML = _cmu_payroll_photo_confirmation_html(INLINE_INDEX_HTML)
+
+
+def _separate_payroll_reconciliation_html(html):
+    start=html.index('function gbuPaidOrderCounts(orders){')
+    end=html.index('\n}',start)+2
+    part=html[start:end].replace("const key=String(order.date)+'/'+String(order.card_id);", "const key=order.source==='cmu'&&order.order_id!=null?'cmu/'+order.order_id:String(order.date)+'/'+String(order.card_id);")
+    html=html[:start]+part+html[end:]
+    start=html.index('function gbuPayrollReconciliationCopyText(')
+    end=html.index('\n}',start)+2
+    part=html[start:end].replace("return orderReconciliationText(values,{month,period,source:'gbu',days});", "return orderReconciliationText(values,{month,period,source:'gbu',days}).replace(/^СВЕРКА(?=\\n)/,'СВЕРКА ГБУ');")
+    html=html[:start]+part+html[end:]
+    start=html.index('openCmuPayroll=async function(')
+    end=html.index('\n};',start)+3
+    part=html[start:end]
+    part=part.replace('<button type="button" class="secondary" data-cmu-orders>Зак. · ${data.orders.length} ▾</button>', '${gbuPaidOrderCountsHtml(data)}',1)
+    a=part.index("  qs('[data-cmu-orders]',body).onclick=()=>{")
+    b=part.index('\n  };',a)+5
+    part=part[:a]+"  bindCmuPayrollReconciliationCopy(body,data,month,period);"+part[b:]
+    html=html[:start]+part+html[end:]
+    return html.replace('</body>',r"""<script>
+function cmuPayrollReconciliationCopyText(data,month,period){
+ const result=gbuPaidOrderCounts(data.orders),counts={};
+ result.groups.forEach(group=>{counts[group.category+':'+group.size]=group.count});
+ const values={sources:{cmu:{total:result.total,counts,unallocated:0}}};
+ const days=new Date(Number(month.slice(0,4)),Number(month.slice(5,7)),0).getDate();
+ return orderReconciliationText(values,{month,period,source:'cmu',days})
+  .replace(/^СВЕРКА(?=\n)/,'СВЕРКА ЦМУ').replace(/\n\n\d+ машин(?:а|ы)?$/,'');
+}
+function bindCmuPayrollReconciliationCopy(body,data,month,period){
+ const button=body.querySelector('.gbu-paid-orders>summary');if(!button)return;
+ button.setAttribute('aria-label','Скопировать сверку заказов ЦМУ за выбранный период');
+ button.title='Скопировать сверку ЦМУ';
+ button.onclick=event=>{event.preventDefault();copyOrderReconciliation(cmuPayrollReconciliationCopyText(data,month,period),button)};
+}
+</script>"""+'</body>',1)
+
+INLINE_INDEX_HTML = _separate_payroll_reconciliation_html(INLINE_INDEX_HTML)
