@@ -24387,9 +24387,11 @@ def cmu_staff_payroll(month: str, db: Session=Depends(get_db), user: TelegramUse
     for order in db.scalars(select(Order).where(Order.source=='cmu',Order.status!='cancelled',Order.work_date>=start,Order.work_date<end).order_by(Order.work_date,Order.id)):
         card=dispatch_match_card(db,order)
         record=db.get(CmuPayrollRoster,f'card:{card.chat_id}:{card.message_id}') if card else None
+        planned=dispatch_order_data(db,order,0)
+        leader=planned.get('brigadier') or {}
         item={'order_id':order.id,'card_id':card.id if card else None,'date':order.work_date.isoformat(),
             'surname':order.deceased_name,'category':order.category,'team_size':order.team_size,
-            'revision':dispatch_order_data(db,order,0)['revision'],
+            'revision':planned['revision'],'brigadier':leader.get('display_name') or leader.get('full_name') or 'Бригадир не назначен',
             'revenue':CMU_CLIENT_RATES.get(order.category,{}).get(order.team_size,0),'salary':0,'crew':[], 'confirmed':bool(record)}
         if record:
             saved=json.loads(record.payload);crew=list(saved['crew'])
@@ -25153,7 +25155,7 @@ openCmuPayroll=async function(month=state.selectedDate.slice(0,7),period=Number(
   const response=await api('/api/cmu-staff-payroll?month='+encodeURIComponent(month));if(!active())return;
   const data=gbuPayrollForPeriod(response,month,period);
   const revenue=data.orders.reduce((sum,o)=>sum+Number(o.revenue||0),0);
-  body.innerHTML=`${data.missing.length?`<h4>Укажите состав · ${data.missing.length}</h4><div class="list">${data.orders.filter(o=>!o.confirmed).map(o=>`<button type="button" class="secondary" data-cmu-confirm="${o.order_id}">${esc(fmtDate(o.date))} · ${esc(o.surname)}</button>`).join('')}</div>`:''}<div class="gbu-payroll-total-row"><div class="gbu-financial-totals"><h3>Зарплата: ${cabinetMoney(data.total)} ₽</h3><h3>Приход: ${cabinetMoney(revenue)} ₽</h3><h3>Доход: ${cabinetMoney(revenue-data.total)} ₽</h3></div><button type="button" class="secondary" data-cmu-orders>Зак. · ${data.orders.length} ▾</button></div>${gbuPayrollGroupsHtml(data)}`;
+  body.innerHTML=`${data.missing.length?`<h4>Укажите состав · ${data.missing.length}</h4><div class="list">${data.orders.filter(o=>!o.confirmed).map(o=>`<button type="button" class="secondary" data-payroll-roster="${o.order_id}" data-cmu-confirm="${o.order_id}">${esc(o.date.slice(8)+'.'+o.date.slice(5,7))} · ${esc(o.surname)}<small>${esc(o.brigadier||'Бригадир не назначен')}</small></button>`).join('')}</div>`:''}<div class="gbu-payroll-total-row"><div class="gbu-financial-totals"><h3>Зарплата: ${cabinetMoney(data.total)} ₽</h3><h3>Приход: ${cabinetMoney(revenue)} ₽</h3><h3>Доход: ${cabinetMoney(revenue-data.total)} ₽</h3></div><button type="button" class="secondary" data-cmu-orders>Зак. · ${data.orders.length} ▾</button></div>${gbuPayrollGroupsHtml(data)}`;
   qs('[data-cmu-orders]',body).onclick=()=>{
    const report=openGbuPayrollReport('Заказы ЦМУ',data.orders.map(o=>`<p><b>${esc(fmtDate(o.date))} · ${esc(o.surname)}</b><br>${esc({standard:'Стандарт',vip:'Вип',elite:'Элит'}[o.category]||'—')} · ${o.team_size||'—'} чел. · ${cabinetMoney(o.revenue)} ₽</p>`).join('')||'<p>Заказов нет</p>');
   };
@@ -25170,3 +25172,25 @@ openCmuPayroll=async function(month=state.selectedDate.slice(0,7),period=Number(
 </script>"""+'</body>',1)
 
 INLINE_INDEX_HTML = _unified_gbu_cmu_payroll_html(INLINE_INDEX_HTML)
+
+
+
+def _payroll_months_in_header_html(html):
+    anchor=" const selected=monthRow.querySelector('[aria-pressed=\"true\"]');"
+    html=html.replace(anchor," payrollMoveMonthsToHeader(monthRow);\n"+anchor)
+    return html.replace('</body>',r"""<style id="payroll-months-header-style">
+#modal .modal-head:has(.payroll-header-months){display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;margin-bottom:9px}
+#modal .modal-head:has(.payroll-header-months)>h2,#modal .modal-head:has(.payroll-header-months)>h3{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:0;padding:0}
+#modal .modal-head .payroll-header-months{display:flex!important;grid-column:1;grid-row:1;flex-wrap:nowrap!important;width:100%;min-width:0;max-width:none;overflow-x:auto;overflow-y:hidden;gap:5px!important;border:0!important;border-radius:0!important;background:transparent!important;padding:0!important;margin:0!important;scrollbar-width:none}
+#modal .modal-head .payroll-header-months button{flex:0 0 auto;min-height:35px!important;height:35px;padding:5px 8px!important;font-size:12px!important;border-radius:9px!important;white-space:nowrap}
+#modal .modal-head:has(.payroll-header-months)>#gbuPayrollYearButton{grid-column:2;grid-row:1;margin:0;min-height:35px;padding:5px 7px;font-size:12px}
+#modal .modal-head:has(.payroll-header-months)>#closeModal{grid-column:3;grid-row:1;margin:0}
+</style><script>
+function payrollMoveMonthsToHeader(monthRow){
+ const header=qs('#modal .modal-head'),year=qs('#gbuPayrollYearButton');
+ if(!header||!year||!monthRow)return;
+ monthRow.classList.add('payroll-header-months');year.before(monthRow);
+}
+</script></body>""",1)
+
+INLINE_INDEX_HTML = _payroll_months_in_header_html(INLINE_INDEX_HTML)
