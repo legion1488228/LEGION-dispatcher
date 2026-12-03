@@ -4918,9 +4918,23 @@ def _requested_staff_from_orders(db, work_date, *, include_carryouts=True):
 VLAD_ALLOWANCE_RATE_CENTS = 10000  # 100 ₽ per requested staff place, excluding carryouts.
 
 
-def _vlad_allowance_cents(db, work_date):
+def _vlad_allowance_breakdown(db, work_date):
+    # Count staff places per order, exactly as in the earnings deduction.
+    # Carryouts do not earn this allowance, including paired carryouts.
     counts = _requested_staff_by_source(db, work_date, include_carryouts=False)
-    return sum(count * (5000 if source == 'cmu' else 10000) for source, count in counts.items())
+    by_source=[{'source':source,'label':SOURCE_LABELS[source],
+        'staff_count':counts.get(source,0),'rate':5000 if source=='cmu' else 10000,
+        'amount':counts.get(source,0)*(5000 if source=='cmu' else 10000)}
+        for source in ('private','gbu','cmu')]
+    by_rate=[{'rate':rate,'staff_count':sum(x['staff_count'] for x in by_source if x['rate']==rate),
+              'amount':sum(x['amount'] for x in by_source if x['rate']==rate)} for rate in (10000,5000)]
+    return {'work_date':work_date.isoformat(),'by_source':by_source,'by_rate':by_rate,
+            'staff_count':sum(x['staff_count'] for x in by_source),
+            'amount':sum(x['amount'] for x in by_source)}
+
+
+def _vlad_allowance_cents(db, work_date):
+    return _vlad_allowance_breakdown(db,work_date)['amount']
 
 
 def _vlad_allowance_month(db, month):
@@ -25017,3 +25031,43 @@ INLINE_INDEX_HTML = _uppercase_private_control_labels_html(INLINE_INDEX_HTML)
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>',r'''<style id="private-control-badge-uppercase">
 #ownerBrigadeControlContent .bc-kind-private>span:first-child{text-transform:uppercase}
 </style></body>''',1)
+
+
+
+@app.get('/api/vlad-allowance-day/{work_date}')
+def get_vlad_allowance_day(work_date:date,db:Session=Depends(get_db),user:TelegramUser=Depends(require_admin)):
+    if not _can_view_vlad_allowance(db,user):
+        raise HTTPException(403,'Надбавка доступна Владу Рязанскому и владельцу')
+    return _vlad_allowance_breakdown(db,work_date)
+
+
+def _vlad_daily_breakdown_html(html):
+    old='<td class="vlad-deduction"><b>${money(data.net_after_vlad.daily[String(day)]-values.reduce((a,b)=>a+b,0))}</b></td>'
+    new="""<td class="vlad-deduction"><button type="button" class="vlad-day-breakdown" data-vlad-breakdown-date="${month}-${String(day).padStart(2,'0')}" aria-label="Расшифровка надбавки Владу за ${day} число">${money(data.net_after_vlad.daily[String(day)]-values.reduce((a,b)=>a+b,0))}</button></td>"""
+    html=html.replace(old,new,1)
+    html=html.replace('1 сотрудник = 100 ₽ · без выносов','Частные и ГБУ — 100 ₽ · ЦМУ — 50 ₽ · без выносов',1)
+    html=html.replace('<tr data-vlad-day="${x.day}"', '<tr data-vlad-breakdown-date="${x.work_date}" data-vlad-day="${x.day}"',1)
+    return html.replace('</body>',r"""<style id="vlad-daily-breakdown-style">
+#personalGrid .vlad-day-breakdown{display:block;width:100%;min-height:32px;padding:4px 1px;border:0;background:transparent;color:inherit;font:inherit;font-weight:700;cursor:pointer;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+.vlad-breakdown-dialog{box-sizing:border-box;width:min(420px,94vw);max-height:85vh;overflow:auto;padding:16px;border:1px solid var(--gold);border-radius:16px;background:var(--panel);color:var(--text)}
+.vlad-breakdown-dialog::backdrop{background:#0007}.vlad-breakdown-dialog header{display:flex;align-items:center;justify-content:space-between;gap:8px}.vlad-breakdown-dialog h3{margin:0;font-size:17px}.vlad-breakdown-dialog table{width:100%;border-collapse:collapse;font-size:14px}.vlad-breakdown-dialog td,.vlad-breakdown-dialog th{padding:8px 3px;text-align:right;border-bottom:1px solid var(--line)}.vlad-breakdown-dialog td:first-child,.vlad-breakdown-dialog th:first-child{text-align:left}
+#vladAllowanceBody tr[data-vlad-breakdown-date]{cursor:pointer}
+</style><script>
+async function openVladDailyBreakdown(day){
+ if(document.querySelector('.vlad-breakdown-dialog'))return;
+ const dialog=document.createElement('dialog');dialog.className='vlad-breakdown-dialog';
+ dialog.innerHTML=`<header><h3>Надбавка Владу · ${esc(fmtDate(day))}</h3><button type="button" aria-label="Закрыть">×</button></header><div data-breakdown-body role="status">Загрузка…</div>`;
+ document.body.append(dialog);const close=()=>dialog.remove();qs('header button',dialog).onclick=close;dialog.oncancel=e=>{e.preventDefault();close()};dialog.showModal();
+ const body=qs('[data-breakdown-body]',dialog);
+ try{
+  const data=await api('/api/vlad-allowance-day/'+encodeURIComponent(day));if(!dialog.isConnected)return;
+  body.innerHTML=`<table><thead><tr><th>Ставка</th><th>Человек</th><th>Сумма</th></tr></thead><tbody>${data.by_rate.map(row=>`<tr><th>${money(row.rate)} ₽</th><td>${row.staff_count}</td><td><b>${money(row.amount)} ₽</b></td></tr>`).join('')}</tbody></table><p>Итого: <b>${money(data.amount)} ₽</b></p><table><thead><tr><th>Заказы</th><th>Человек</th><th>Сумма</th></tr></thead><tbody>${data.by_source.map(row=>`<tr><td>${esc(row.label)}</td><td>${row.staff_count}</td><td>${money(row.amount)} ₽</td></tr>`).join('')}</tbody></table><p class="muted">Количество учитывается по каждому заказу. Выносы не включаются.</p>`;
+ }catch(error){if(dialog.isConnected)body.textContent=error.message}
+}
+document.addEventListener('click',event=>{
+ const button=event.target.closest?.('[data-vlad-breakdown-date]');if(!button)return;
+ event.preventDefault();event.stopPropagation();openVladDailyBreakdown(button.dataset.vladBreakdownDate);
+});
+</script></body>""",1)
+
+INLINE_INDEX_HTML = _vlad_daily_breakdown_html(INLINE_INDEX_HTML)
