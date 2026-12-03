@@ -25035,7 +25035,7 @@ INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>',r'''<style id="private-c
 
 
 @app.get('/api/vlad-allowance-day/{work_date}')
-def get_vlad_allowance_day(work_date:date,db:Session=Depends(get_db),user:TelegramUser=Depends(require_admin)):
+def get_vlad_allowance_day(work_date:date,db:Session=Depends(get_db),user:TelegramUser=Depends(require_app_user)):
     if not _can_view_vlad_allowance(db,user):
         raise HTTPException(403,'Надбавка доступна Владу Рязанскому и владельцу')
     return _vlad_allowance_breakdown(db,work_date)
@@ -25058,11 +25058,19 @@ async function openVladDailyBreakdown(day){
  if(document.querySelector('.vlad-breakdown-dialog'))return;
  const dialog=document.createElement('dialog');dialog.className='vlad-breakdown-dialog';
  dialog.innerHTML=`<header><h3>Надбавка Владу · ${esc(fmtDate(day))}</h3><button type="button" aria-label="Закрыть">×</button></header><div data-breakdown-body role="status">Загрузка…</div>`;
+ dialog.addEventListener('click',event=>{
+  event.stopPropagation();
+  if(event.target!==dialog)return;
+  const rect=dialog.getBoundingClientRect();
+  if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)close();
+ });
+ dialog.addEventListener('pointerdown',event=>event.stopPropagation());
+ dialog.addEventListener('pointerup',event=>event.stopPropagation());
  document.body.append(dialog);const close=()=>dialog.remove();qs('header button',dialog).onclick=close;dialog.oncancel=e=>{e.preventDefault();close()};dialog.showModal();
  const body=qs('[data-breakdown-body]',dialog);
  try{
   const data=await api('/api/vlad-allowance-day/'+encodeURIComponent(day));if(!dialog.isConnected)return;
-  body.innerHTML=`<table><thead><tr><th>Ставка</th><th>Человек</th><th>Сумма</th></tr></thead><tbody>${data.by_rate.map(row=>`<tr><th>${money(row.rate)} ₽</th><td>${row.staff_count}</td><td><b>${money(row.amount)} ₽</b></td></tr>`).join('')}</tbody></table><p>Итого: <b>${money(data.amount)} ₽</b></p><table><thead><tr><th>Заказы</th><th>Человек</th><th>Сумма</th></tr></thead><tbody>${data.by_source.map(row=>`<tr><td>${esc(row.label)}</td><td>${row.staff_count}</td><td>${money(row.amount)} ₽</td></tr>`).join('')}</tbody></table><p class="muted">Количество учитывается по каждому заказу. Выносы не включаются.</p>`;
+  body.innerHTML=`<table><thead><tr><th>Ставка</th><th>Человек</th><th>Сумма</th></tr></thead><tbody>${data.by_rate.map(row=>`<tr><th>${money(row.rate)} ₽</th><td>${row.staff_count}</td><td><b>${money(row.amount)} ₽</b></td></tr>`).join('')}</tbody></table><p>Итого: <b>${money(data.amount)} ₽</b></p><table><thead><tr><th>Заказы</th><th>Человек</th><th>Сумма</th></tr></thead><tbody>${data.by_source.map(row=>`<tr><td>${esc(row.label)}</td><td>${row.staff_count}</td><td>${money(row.amount)} ₽</td></tr>`).join('')}</tbody></table>`;
  }catch(error){if(dialog.isConnected)body.textContent=error.message}
 }
 document.addEventListener('click',event=>{
@@ -25072,3 +25080,27 @@ document.addEventListener('click',event=>{
 </script></body>""",1)
 
 INLINE_INDEX_HTML = _vlad_daily_breakdown_html(INLINE_INDEX_HTML)
+
+
+
+def _compact_vlad_breakdown_html(html):
+    old='<td class="cabinet-allowance">+${cabinetMoney(row.allowance||0)}</td>'
+    new='<td class="cabinet-allowance" role="button" tabindex="0" data-vlad-breakdown-date="${row.work_date}" aria-label="Расшифровка надбавки за ${row.work_date}">+${cabinetMoney(row.allowance||0)}</td>'
+    html=html.replace(old,new,1)
+    return html.replace('</body>',r"""<style id="compact-vlad-breakdown">
+dialog.vlad-breakdown-dialog{width:min(350px,92vw);min-width:0;min-height:0;height:auto;max-height:80vh;padding:11px 13px;border-radius:14px}
+dialog.vlad-breakdown-dialog header{gap:6px;margin:0 0 5px;padding:0}
+dialog.vlad-breakdown-dialog h3{font-size:14px;line-height:1.25;margin:0}
+dialog.vlad-breakdown-dialog header button{flex:0 0 30px;width:30px;min-height:30px;height:30px;padding:0;font-size:19px;border-radius:9px}
+dialog.vlad-breakdown-dialog table{font-size:12px;line-height:1.25;margin:0;table-layout:auto}
+dialog.vlad-breakdown-dialog td,dialog.vlad-breakdown-dialog th{padding:5px 2px;white-space:nowrap}
+dialog.vlad-breakdown-dialog p{font-size:14px;line-height:1.2;margin:7px 0}
+.cabinet-allowance[data-vlad-breakdown-date]{cursor:pointer;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+</style><script>
+document.addEventListener('keydown',event=>{
+ const cell=event.target.closest?.('[data-vlad-breakdown-date][role=button]');
+ if(cell&&(event.key==='Enter'||event.key===' ')){event.preventDefault();openVladDailyBreakdown(cell.dataset.vladBreakdownDate)}
+});
+</script></body>""",1)
+
+INLINE_INDEX_HTML = _compact_vlad_breakdown_html(INLINE_INDEX_HTML)
