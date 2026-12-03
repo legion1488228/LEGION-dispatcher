@@ -25054,6 +25054,7 @@ def _vlad_daily_breakdown_html(html):
 #vladAllowanceBody tr[data-vlad-breakdown-date]{cursor:pointer}
 </style><script>
 async function openVladDailyBreakdown(day){
+ const money=value=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(Number(value||0)/100);
  if(document.querySelector('.vlad-breakdown-dialog'))return;
  const dialog=document.createElement('dialog');dialog.className='vlad-breakdown-dialog';
  dialog.innerHTML=`<header><h3>Надбавка Владу · ${esc(fmtDate(day))}</h3><button type="button" aria-label="Закрыть">×</button></header><div data-breakdown-body role="status">Загрузка…</div>`;
