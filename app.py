@@ -20052,7 +20052,7 @@ def gbu_allocation_cowork_history(db, cashier_employee_ids, recipient_ids, as_of
 def gbu_allocation_source(db, user, month, half):
     _require_gbu_payroll_owner(db, user)
     periods = gbu_allocation_periods(month, half)
-    payroll = json.loads(gbu_staff_payroll(month, db, user).body)
+    payroll = combined_payroll_data(month, db, user)
     start, end = periods['salary_start'], periods['salary_end']
     missing = [p for p in payroll['missing'] if start <= p['date'] <= end]
     profiles = {p.id: p for p in db.scalars(select(Employee).where(
@@ -20091,7 +20091,7 @@ def gbu_allocation_source(db, user, month, half):
     history = gbu_allocation_cowork_history(db,
         {c['employee_id'] for c in cashiers if c['employee_id']},
         {p['id'] for p in people if p['id'] > 0}, datetime.now(MOSCOW).date())
-    source = {'contact_format': 1, 'split_payment_format': 1, 'split_payment_layout': 3, 'employee_notice_format': 1, 'allocation_rule': 'self_first_confirmed_cowork_all_history_v9', 'periods': periods, 'people': sorted(people, key=lambda p:p['id']),
+    source = {'salary_sources':['gbu','cmu'], 'contact_format': 1, 'split_payment_format': 1, 'split_payment_layout': 3, 'employee_notice_format': 1, 'allocation_rule': 'self_first_confirmed_cowork_all_history_v9', 'periods': periods, 'people': sorted(people, key=lambda p:p['id']),
               'cashiers': sorted(cashiers, key=lambda p:p['tg_id']), 'missing': missing, 'cowork_history': history}
     digest = hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     plan = dict(build_gbu_cash_allocation(people, cashiers, history['pairs']), **periods, snapshot=digest,
@@ -24387,12 +24387,13 @@ def cmu_staff_payroll(month: str, db: Session=Depends(get_db), user: TelegramUse
     for order in db.scalars(select(Order).where(Order.source=='cmu',Order.status!='cancelled',Order.work_date>=start,Order.work_date<end).order_by(Order.work_date,Order.id)):
         card=dispatch_match_card(db,order)
         record=db.get(CmuPayrollRoster,f'card:{card.chat_id}:{card.message_id}') if card else None
+        photo_received=bool(card and effective_order_photo(db,card).get('first_received'))
         planned=dispatch_order_data(db,order,0)
         leader=planned.get('brigadier') or {}
         item={'order_id':order.id,'card_id':card.id if card else None,'date':order.work_date.isoformat(),
             'surname':order.deceased_name,'category':order.category,'team_size':order.team_size,
             'revision':planned['revision'],'brigadier':leader.get('display_name') or leader.get('full_name') or 'Бригадир не назначен',
-            'revenue':CMU_CLIENT_RATES.get(order.category,{}).get(order.team_size,0),'salary':0,'crew':[], 'confirmed':bool(record)}
+            'revenue':CMU_CLIENT_RATES.get(order.category,{}).get(order.team_size,0),'salary':0,'crew':[], 'confirmed':bool(record),'first_photo_received':photo_received}
         if record:
             saved=json.loads(record.payload);crew=list(saved['crew'])
             for i in range(int(saved.get('external_member_count') or 0)):
@@ -24402,7 +24403,7 @@ def cmu_staff_payroll(month: str, db: Session=Depends(get_db), user: TelegramUse
                 person=people.setdefault(member['id'],{'id':member['id'],'name':member['name'],'amount':0,'exits':0,'orders':[]})
                 person['amount']+=member['amount'];person['exits']+=1
                 person['orders'].append({'date':item['date'],'surname':item['surname'],'category':item['category'],'amount':member['amount'],'role':member['role'],'card_id':item['card_id']})
-        else: missing.append({'date':item['date'],'surname':item['surname']})
+        elif photo_received: missing.append({'date':item['date'],'surname':item['surname'],'order_id':item['order_id'],'card_id':item['card_id']})
         item['income']=item['revenue']-item['salary'];orders.append(item)
     return JSONResponse({'month':month,'orders':orders,'employees':sorted(people.values(),key=lambda x:(-x['amount'],x['name'])),
         'missing':missing,'total':sum(p['amount'] for p in people.values()),'revenue':sum(o['revenue'] for o in orders)},headers={'Cache-Control':'private, no-store'})
@@ -25155,7 +25156,7 @@ openCmuPayroll=async function(month=state.selectedDate.slice(0,7),period=Number(
   const response=await api('/api/cmu-staff-payroll?month='+encodeURIComponent(month));if(!active())return;
   const data=gbuPayrollForPeriod(response,month,period);
   const revenue=data.orders.reduce((sum,o)=>sum+Number(o.revenue||0),0);
-  body.innerHTML=`${data.missing.length?`<h4>Укажите состав · ${data.missing.length}</h4><div class="list">${data.orders.filter(o=>!o.confirmed).map(o=>`<button type="button" class="secondary" data-payroll-roster="${o.order_id}" data-cmu-confirm="${o.order_id}">${esc(o.date.slice(8)+'.'+o.date.slice(5,7))} · ${esc(o.surname)}<small>${esc(o.brigadier||'Бригадир не назначен')}</small></button>`).join('')}</div>`:''}<div class="gbu-payroll-total-row"><div class="gbu-financial-totals"><h3>Зарплата: ${cabinetMoney(data.total)} ₽</h3><h3>Приход: ${cabinetMoney(revenue)} ₽</h3><h3>Доход: ${cabinetMoney(revenue-data.total)} ₽</h3></div><button type="button" class="secondary" data-cmu-orders>Зак. · ${data.orders.length} ▾</button></div>${gbuPayrollGroupsHtml(data)}`;
+  body.innerHTML=`${data.missing.length?`<h4>Укажите состав · ${data.missing.length}</h4><div class="list">${data.orders.filter(o=>!o.confirmed&&o.first_photo_received).map(o=>`<button type="button" class="secondary" data-payroll-roster="${o.order_id}" data-cmu-confirm="${o.order_id}">${esc(o.date.slice(8)+'.'+o.date.slice(5,7))} · ${esc(o.surname)}<small>${esc(o.brigadier||'Бригадир не назначен')}</small></button>`).join('')}</div>`:''}<div class="gbu-payroll-total-row"><div class="gbu-financial-totals"><h3>Зарплата: ${cabinetMoney(data.total)} ₽</h3><h3>Приход: ${cabinetMoney(revenue)} ₽</h3><h3>Доход: ${cabinetMoney(revenue-data.total)} ₽</h3></div><button type="button" class="secondary" data-cmu-orders>Зак. · ${data.orders.length} ▾</button></div>${gbuPayrollGroupsHtml(data)}`;
   qs('[data-cmu-orders]',body).onclick=()=>{
    const report=openGbuPayrollReport('Заказы ЦМУ',data.orders.map(o=>`<p><b>${esc(fmtDate(o.date))} · ${esc(o.surname)}</b><br>${esc({standard:'Стандарт',vip:'Вип',elite:'Элит'}[o.category]||'—')} · ${o.team_size||'—'} чел. · ${cabinetMoney(o.revenue)} ₽</p>`).join('')||'<p>Заказов нет</p>');
   };
@@ -25206,7 +25207,7 @@ def _cmu_payroll_photo_confirmation_html(html):
     start=html.index('openCmuPayroll=async function(')
     end=html.index('\n};',start)+3
     part=html[start:end]
-    part=part.replace('const data=gbuPayrollForPeriod(response,month,period);', "const data=gbuPayrollForPeriod(response,month,period);\n  data.orders.forEach(order=>order.source='cmu');\n  body._payrollMissingOrders=data.orders.filter(order=>!order.confirmed);",1)
+    part=part.replace('const data=gbuPayrollForPeriod(response,month,period);', "const data=gbuPayrollForPeriod(response,month,period);\n  data.orders.forEach(order=>order.source='cmu');\n  body._payrollMissingOrders=data.orders.filter(order=>!order.confirmed&&order.first_photo_received);",1)
     old="""  qsa('[data-cmu-confirm]',body).forEach(button=>button.onclick=async()=>{
    const order=data.orders.find(o=>String(o.order_id)===button.dataset.cmuConfirm);button.disabled=true;
    try{await api('/api/dispatch-board/orders/'+order.order_id+'/approve',{method:'POST',body:JSON.stringify({revision:order.revision})});if(active())openCmuPayroll(month,period)}catch(error){if(active()){toast(error.message);button.disabled=false}}
@@ -25257,3 +25258,90 @@ function bindCmuPayrollReconciliationCopy(body,data,month,period){
 </script>"""+'</body>',1)
 
 INLINE_INDEX_HTML = _separate_payroll_reconciliation_html(INLINE_INDEX_HTML)
+
+
+
+def combined_payroll_data(month,db,user):
+    gbu=json.loads(gbu_staff_payroll(month,db,user).body)
+    cmu=json.loads(cmu_staff_payroll(month,db,user).body)
+    people={};orders=[];missing=[]
+    gbu_rates={'standard':{4:8600,6:12800},'elite':{4:13200,6:19800}}
+    for source,data in (('gbu',gbu),('cmu',cmu)):
+        for original in data['employees']:
+            person=people.setdefault(original['id'],dict(original,orders=[],amount=0,exits=0))
+            if original.get('payroll_card_role')=='brigadier':person['payroll_card_role']='brigadier'
+            for row in original['orders']:
+                person['orders'].append(dict(row,source=source))
+                person['amount']+=int(row['amount']);person['exits']+=1
+        for row in data['orders']:
+            if source=='gbu':
+                revenue=gbu_rates.get(row.get('category'),{}).get(row.get('team_size'),0)+1000
+                orders.append(dict(row,source=source,confirmed=True,revenue=revenue))
+            else:orders.append(dict(row,source=source))
+        missing.extend(dict(row,source=source) for row in data['missing'])
+    # GBU unconfirmed photo orders live in `missing`, rather than `orders`.
+    orders.extend(dict(row,confirmed=False,first_photo_received=True,revenue=0) for row in missing if row['source']=='gbu')
+    return {'month':month,'employees':list(people.values()),'orders':orders,'missing':missing,
+            'total':sum(p['amount'] for p in people.values())}
+
+
+@app.get('/api/combined-staff-payroll')
+def combined_staff_payroll(month:str,db:Session=Depends(get_db),user:TelegramUser=Depends(require_app_user)):
+    _require_gbu_payroll_owner(db,user)
+    return JSONResponse(combined_payroll_data(month,db,user),headers={'Cache-Control':'private, no-store'})
+
+
+def _combined_salary_html(html):
+    # Clone the source-aware CMU view, preserving the existing source tabs.
+    start=html.index('openCmuPayroll=async function(')
+    end=html.index('\n};',start)+3
+    full=html[start:end].replace('openCmuPayroll','openAllPayroll').replace('/api/cmu-staff-payroll?','/api/combined-staff-payroll?')
+    full=full.replace('openAllPayroll=async function(', 'async function openAllPayroll(')
+    full=full.replace("showModal('Зарплата ЦМУ'", "showModal('Вся зарплата · ГБУ + ЦМУ'")
+    full=full.replace("data.orders.forEach(order=>order.source='cmu');", "body.dataset.payrollScope='all';")
+    full=full.replace("data.orders.filter(order=>!order.confirmed&&order.first_photo_received)","data.orders.filter(order=>!order.confirmed&&order.first_photo_received)")
+    full=full.replace('bindCmuPayrollDateButtons(body,month,period);','bindAllPayrollDateButtons(body,month,period);')
+    full=full.replace('bindCmuPayrollReconciliationCopy(body,data,month,period);',"""bindAllPayrollReconciliationCopy(body,data,month,period);\n  await loadGbuPayrollPayers(data,month,period);if(!active())return;\n  body.querySelectorAll('[data-payroll-person]').forEach(button=>{const p=data.employees.find(x=>String(x.id)===button.dataset.payrollPerson);if(p)button.insertAdjacentHTML('beforeend',gbuPayrollPayersHtml(p))});\n  addGbuCashAllocationButton(body,month,period);\n  watchGbuPayrollPayers(body,data,month,period);""")
+    full=full.replace("<h4>Укажите состав · ${data.missing.length}</h4>","<h4>Укажите состав · ${data.missing.length}</h4>")
+    full=full.replace('data-cmu-confirm="${o.order_id}"','data-cmu-confirm="${o.source}:${o.order_id??o.card_id}"')
+    full=full.replace('String(o.order_id)===button.dataset.cmuConfirm',"(o.source+':'+(o.order_id??o.card_id))===button.dataset.cmuConfirm")
+    full=full.replace('Отчёт сотрудника · ЦМУ','Отчёт сотрудника · ГБУ + ЦМУ')
+    full=full.replace("${esc(o.date.slice(8)+'.'+o.date.slice(5,7))} · ${esc(o.surname)}", "${o.source==='cmu'?'ЦМУ':'ГБУ'} · ${esc(o.date.slice(8)+'.'+o.date.slice(5,7))} · ${esc(o.surname)}")
+
+    full=full.replace('${esc(fmtDate(o.date))} · ${esc(o.surname)}',"""${o.source==='cmu'?'ЦМУ':'ГБУ'} · ${esc(fmtDate(o.date))} · ${esc(o.surname)}""")
+    # No allocation actions or combined payer shares in the separate GBU tab.
+    start=html.index('async function openGbuPayroll(');end=html.index('async function openGbuPayrollRoster(',start)
+    part=html[start:end].replace('  addGbuCashAllocationButton(body,month,period);','').replace('  watchGbuPayrollPayers(body,data,month,period);','').replace('  await loadGbuPayrollPayers(data,month,period);if(!active())return;','')
+    html=html[:start]+part+html[end:]
+    # Add a third tab to both existing views and the combined clone.
+    def tabs(part,selected):
+        part=part.replace('<div class="payroll-source-tabs"', '<div class="payroll-source-tabs"')
+        anchor='<button type="button" data-payroll-source="cmu" aria-pressed="'+('true' if selected=='cmu' else 'false')+'">ЦМУ</button>'
+        if selected=='all':
+            part=part.replace('data-payroll-source="cmu" aria-pressed="true"','data-payroll-source="cmu" aria-pressed="false"')
+            anchor=anchor.replace('"true"','"false"')
+        return part.replace(anchor,anchor+'<button type="button" data-payroll-source="all" aria-pressed="'+('true' if selected=='all' else 'false')+'">Вся ЗП</button>',1)
+    start=html.index('async function openGbuPayroll(');end=html.index('async function openGbuPayrollRoster(',start)
+    part=tabs(html[start:end],'gbu');part=part.replace(" qs('[data-payroll-source=cmu]').onclick=()=>openCmuPayroll(month,period);", " qs('[data-payroll-source=cmu]').onclick=()=>openCmuPayroll(month,period);\n qs('[data-payroll-source=all]').onclick=()=>openAllPayroll(month,period);",1);html=html[:start]+part+html[end:]
+    start=html.index('openCmuPayroll=async function(');end=html.index('\n};',start)+3
+    part=tabs(html[start:end],'cmu');part=part.replace(" qs('[data-payroll-source=gbu]').onclick=()=>openGbuPayroll(month,period);", " qs('[data-payroll-source=gbu]').onclick=()=>openGbuPayroll(month,period);\n qs('[data-payroll-source=all]').onclick=()=>openAllPayroll(month,period);",1);html=html[:start]+part+html[end:]
+    full=tabs(full,'all')
+    full=full.replace("qs('[data-payroll-source=gbu]').onclick=()=>openGbuPayroll(month,period);", "qs('[data-payroll-source=gbu]').onclick=()=>openGbuPayroll(month,period);\n qs('[data-payroll-source=cmu]').onclick=()=>openCmuPayroll(month,period);")
+    start=html.index('function bindCmuPayrollDateButtons(');end=html.index('\n}',start)+2
+    picker=html[start:end].replace('bindCmuPayrollDateButtons','bindAllPayrollDateButtons').replace('openCmuPayroll(next,period)','openAllPayroll(next,period)')
+    # Return to the combined tab after viewing/confirming either source.
+    html=html.replace("source:order.source||'gbu'}", "source:order.source||'gbu',payrollScope:body.dataset.payrollScope}",1)
+    html=html.replace("if(context.source==='cmu')openCmuPayroll(month,period);else openGbuPayroll(month,period)", "if(context.payrollScope==='all')openAllPayroll(month,period);else if(context.source==='cmu')openCmuPayroll(month,period);else openGbuPayroll(month,period)",1)
+    html=html.replace("qs('[data-allocation-back]',root).onclick=()=>openGbuPayroll(month,period)","qs('[data-allocation-back]',root).onclick=()=>openAllPayroll(month,period)")
+    return html.replace('</body>','<script>'+picker+'\n'+full+r"""
+function bindAllPayrollReconciliationCopy(body,data,month,period){
+ const button=body.querySelector('.gbu-paid-orders>summary');if(!button)return;
+ button.onclick=event=>{event.preventDefault();const gbu={orders:data.orders.filter(o=>o.source==='gbu')},cmu={orders:data.orders.filter(o=>o.source==='cmu')};copyOrderReconciliation(gbuPayrollReconciliationCopyText(gbu,month,period)+'\n\n'+cmuPayrollReconciliationCopyText(cmu,month,period),button)};
+}
+</script><style>
+#modal .payroll-source-tabs{display:grid!important;grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:7px!important;width:100%}
+#modal .payroll-source-tabs>button{width:100%;min-width:0;border-radius:12px;padding:7px 8px}
+#modal .payroll-source-tabs>button[data-payroll-source=all][aria-pressed=true]{background:var(--gold);color:#302918}
+</style>"""+'</body>',1)
+
+INLINE_INDEX_HTML = _combined_salary_html(INLINE_INDEX_HTML)
