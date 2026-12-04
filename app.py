@@ -25433,3 +25433,26 @@ function bindAllPayrollReconciliationCopy(body,data,month,period){
 </style>"""+'</body>',1)
 
 INLINE_INDEX_HTML = _combined_salary_html(INLINE_INDEX_HTML)
+
+# Keep the editor's grid rows compact when a cell contains agent defaults.
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>', r'''<style id="dispatch-editor-structured-layout">
+#modal #dispatchEditor .dispatch-editor-fields{align-items:start;gap:7px 8px}
+#modal #dispatchEditor .dispatch-editor-fields>label{align-self:start;align-content:start;min-width:0;gap:3px;margin:0}
+#modal #dispatchEditor [hidden]{display:none!important}
+#modal #dispatchEditor .dispatch-editor-fields>label:has(>[name=organization]),
+#modal #dispatchEditor .dispatch-editor-fields>label:has(>[name=deceased_name]),
+#modal #dispatchEditor .dispatch-editor-fields>label:has(>input[type=number]){grid-column:1/-1}
+#modal #dispatchEditor .dispatch-agent-conditions{grid-column:1/-1;border:1px solid var(--line);border-radius:10px;padding:7px 8px;gap:5px;background:var(--panel2)}
+#modal #dispatchEditor .dispatch-agent-conditions>small{display:none}
+#modal #dispatchEditor .dispatch-agent-conditions>label{align-content:start;gap:3px;margin:0}
+#modal #dispatchEditor label.dispatch-remember-agent{margin:0;min-height:28px;font-size:12px;line-height:1.3}
+#modal #dispatchEditor .dispatch-editor-fields input:not([type=checkbox]),
+#modal #dispatchEditor .dispatch-editor-fields select{box-sizing:border-box;min-width:0;min-height:36px;margin:0;padding:6px 8px;font-size:16px;line-height:1.2}
+#modal #dispatchEditor .dispatch-private-agents>button{min-height:32px;padding:5px 9px;font-size:12px}
+#modal #dispatchEditor>.private-source-text{height:auto;min-height:0;max-height:120px;margin-bottom:5px}
+#modal #dispatchEditor .private-source-content{flex:0 1 auto;max-height:72px;padding-bottom:5px}
+#modal #dispatchEditor .private-source-content p{margin-bottom:0}
+#modal #dispatchEditor .dispatch-route-title{margin:3px 0 0}
+#modal #dispatchEditor .dispatch-arrival-hint{margin:0;font-size:10px;line-height:1.2}
+#modal #dispatchEditor .dispatch-order-comment{margin-top:2px}
+</style>'''+'</body>', 1)
