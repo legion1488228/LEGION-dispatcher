@@ -14075,6 +14075,7 @@ class DispatchPlanInput(BaseModel):
     agent_phone: StrictStr = Field(default='', max_length=50)
     agent_phone_auto: StrictBool = False
     agent_contact_preference: StrictStr | None = Field(default=None, max_length=500)
+    remember_agent_comment: StrictBool = False
     category: Literal['standard', 'vip', 'elite', 'carryout'] | None = None
     team_size: StrictInt | None = Field(default=None, ge=2, le=10)
     deceased_name: StrictStr = Field(default='', max_length=100)
@@ -14748,6 +14749,37 @@ def dispatch_validate_plan(data):
     return missing
 
 
+def dispatch_remember_agent_conditions(db, user, data, agent_name, agent_phone):
+    """Only an explicit owner choice changes a contact's future defaults.
+
+    Uses the order transaction; saving order.notes never writes the directory.
+    Existing orders retain their own agent_contact_preference snapshot.
+    """
+    if not data.remember_agent_comment:
+        return
+    if not _is_owner(db, user.id):
+        raise HTTPException(403, 'Постоянные условия агента может менять только владелец')
+    if data.source != 'private' or data.agent_contact_preference is None:
+        raise HTTPException(422, 'Постоянные условия доступны только для частного агента')
+    phone = private_agent_phone_number(agent_phone)
+    alias_key, name_key = private_agent_phone_key(data.organization), private_agent_phone_key(agent_name)
+    if not alias_key or not name_key or not phone:
+        raise HTTPException(422, 'Чтобы запомнить условия, укажите «От кого», имя и номер агента')
+    # Edited directory contacts keep their original key after renaming.
+    contacts = json.loads(dispatch_private_agents(db, user).body)['items']
+    matches = [item['key'] for item in contacts
+               if private_agent_phone_key(item['organization']) == alias_key
+               and private_agent_phone_key(item['agent_name']) == name_key
+               and item['phone'] == phone]
+    if len(matches) > 1:
+        raise HTTPException(409, 'Найдено несколько карточек агента. Уточните контакт в справочнике')
+    key = matches[0] if matches else private_agent_contact_key(data.organization, agent_name, phone)
+    db.execute(text('''
+        INSERT INTO private_agent_comments (contact_key, comment) VALUES (:key, :comment)
+        ON CONFLICT (contact_key) DO UPDATE SET comment = excluded.comment
+    '''), {'key': key, 'comment': data.agent_contact_preference.strip()})
+
+
 def dispatch_editable(db, order, revision):
     plan = db.get(DispatchPlan, order.id)
     if plan and plan.approved_card_id:
@@ -14779,6 +14811,7 @@ def dispatch_create(data: DispatchPlanInput, db: Session = Depends(get_db), user
     agent_name, agent_phone = data.agent_name.strip(), brigadier_phone8(data.agent_phone)
     if data.source == 'private':
         agent_name, agent_phone = dispatch_private_agent_contact(db,data.organization,agent_name,agent_phone)
+    dispatch_remember_agent_conditions(db, user, data, agent_name, agent_phone)
     order = Order(public_id=_public_id(), source=data.source, work_date=data.work_date,
         issue_time=data.issue_time or time(0,0), arrival_time=arrival, deceased_name=data.deceased_name.strip(),
         route='\n'.join(route_fields.values()), category=data.category or '', team_size=data.team_size or 0,
@@ -14918,6 +14951,7 @@ def dispatch_update(order_id: int, data: DispatchPlanInput, db: Session = Depend
     if order.source=='private':
         order.agent_name,order.agent_phone=dispatch_private_agent_contact(
             db,order.organization,order.agent_name,order.agent_phone,order.id)
+    dispatch_remember_agent_conditions(db, user, data, order.agent_name, order.agent_phone)
     if data.notes is not None: order.notes=data.notes.strip()
     order.arrival_time=(datetime.combine(data.work_date,data.issue_time)-timedelta(minutes=30)).time() if data.issue_time else None
     if missing: order.status='draft'
@@ -15261,7 +15295,7 @@ def dispatch_message(order, number):
         f'Быть: {order["arrival_time"] or "—"}',
         '', 'Маршрут:']
     if order.get('agent_contact_preference'):
-        lines.insert(3, 'Пожелания по связи: ' + escape(order['agent_contact_preference']))
+        lines.insert(3, 'Условия агента: ' + escape(order['agent_contact_preference']))
     fields=order.get('route_fields') or {}
     destination_label='Кремация' if order.get('destination_type') == 'cremation' else 'Кладбище'
     for key,label in [('morgue','Морг'),('church','Храм'),('cemetery',destination_label)]:
@@ -24678,6 +24712,15 @@ def _cmu_earnings_column_html(html):
     part=part.replace("   if(kind==='earnings'&&column===1){openGbuEarningsDay", "   if(kind==='earnings'&&column===data.cmu_column){openCmuEarningsDay(`${month}-${String(day).padStart(2,'0')}`,{month,kind,left:grid.scrollLeft,top:grid.scrollTop,modalTop:qs('#modal').scrollTop});return}\n   if(kind==='earnings'&&column===1){openGbuEarningsDay",1)
     part=part.replace('<table class="personal-table"><thead>', '<table class="personal-table${kind===\'earnings\'?\' cmu-earnings-table\':\'\'}"><thead>',1)
     html=html[:start]+part+html[end:]
+    # Share GBU earnings layout rules, including the modal header/navigation,
+    # so both daily earnings screens keep the same compact card geometry.
+    import re
+    def share_earnings_style(match):
+        css=match.group(2)
+        for gbu,cmu in (('gbuEarnBody','cmuEarningsDay'),('gbuEarnBack','cmuEarningsBack'),('gbuEarnForm','cmuEarningsDay')):
+            css=css.replace('#'+gbu,':is(#'+gbu+',#'+cmu+')')
+        return match.group(1)+css+match.group(3)
+    html=re.sub(r'(<style\b[^>]*>)(.*?)(</style>)',share_earnings_style,html,flags=re.S)
     extra=r"""
 <style id="cmu-earnings-table-style">
 #personalGrid table.cmu-earnings-table{table-layout:fixed!important;width:100%!important;max-width:100%!important;min-width:0!important;font-size:clamp(8px,2.5vw,12px)}
@@ -24691,13 +24734,21 @@ def _cmu_earnings_column_html(html):
 #personalGrid .cmu-earnings-table .personal-column{width:100%!important;max-width:100%!important;min-width:0;padding:2px 0!important;font-size:inherit}
 #personalGrid .cmu-earnings-table .personal-cell{width:100%;min-width:0;padding:2px 0!important;font-size:inherit;white-space:nowrap;letter-spacing:-.25px}
 #personalGrid .cmu-earnings-table .personal-total td{font-size:clamp(7.5px,2.35vw,11px);letter-spacing:-.3px}
+#cmuEarningsDay .cmu-earning-label{font-size:9px;color:var(--muted);line-height:1.1;margin:0}
+#cmuEarningsDay .cmu-earning-field{display:flex;align-items:center;box-sizing:border-box;min-width:0;min-height:32px;padding:3px 4px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text);font-size:16px;line-height:1.15;overflow-wrap:anywhere}
+#cmuEarningsDay .cmu-earning-details{display:grid;gap:3px;margin:0;font-size:10px;line-height:1.2;font-variant-numeric:tabular-nums}
+#cmuEarningsDay .cmu-earning-details>div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:1px 3px}
+#cmuEarningsDay .cmu-earning-details dt{color:var(--muted)}
+#cmuEarningsDay .cmu-earning-details dd{margin:0;white-space:nowrap}
+#cmuEarningsDay .cmu-earning-status{font-size:9px;line-height:1.15;overflow-wrap:anywhere}
 </style><script>
 async function openCmuEarningsDay(day,resume){
  showModal('ЦМУ · '+fmtDate(day),'<button type="button" class="secondary" id="cmuEarningsBack">← К заработку</button><div id="cmuEarningsDay">Загрузка…</div>');
  const body=qs('#cmuEarningsDay');qs('#cmuEarningsBack').onclick=()=>openPersonalTables(resume);
  try{const data=await api('/api/personal-cmu-day/'+day);if(qs('#cmuEarningsDay')!==body)return;
  const money=value=>cabinetMoney(value/100);
- body.innerHTML=`<p>Доход ЦМУ: <b>${money(data.total)} ₽</b></p><p class="muted">Приход минус зарплата. Машина не начисляется. Надбавка Владу вычитается отдельно в общей таблице.</p>${data.items.map(o=>`<section class="group-block"><b>${esc(o.surname)} · ${esc({standard:'Стандарт',vip:'ВИП',elite:'Элит'}[o.category])} · ${o.team_size} чел.</b><p>Приход: ${money(o.revenue)} ₽</p><p>${o.confirmed?'Зарплата':'Расчётная зарплата до подтверждения состава'}: ${money(o.salary)} ₽</p><p><b>Доход: ${money(o.amount)} ₽</b></p></section>`).join('')||'<p>Заказов ЦМУ за этот день нет.</p>'}`;
+ const categories={standard:'Стандарт',vip:'ВИП',elite:'Элит'},shortCategories={standard:'Ст',vip:'В',elite:'Э'};
+ body.innerHTML=`<h3 style="text-align:right">Итого: ${money(data.total)} ₽</h3><p class="muted">Доход рассчитывается автоматически.</p><div class="gbu-earning-grid">${data.items.map((o,index)=>`<article class="gbu-earning-card"><b>${index+1}. ${esc(o.surname||'Без фамилии')}</b><span class="cmu-earning-label">Категория и состав</span><div class="cmu-earning-field" title="${esc(categories[o.category]||o.category)} · ${o.team_size} чел.">${esc(shortCategories[o.category]||o.category)}${o.team_size}</div><span class="cmu-earning-label">Доход, ₽ · Авто</span><strong class="cmu-earning-field">${money(o.amount)}</strong><dl class="cmu-earning-details"><div><dt>Приход</dt><dd>${money(o.revenue)} ₽</dd></div><div><dt>${o.confirmed?'Зарплата':'ЗП (расчёт)'}</dt><dd>${money(o.salary)} ₽</dd></div></dl>${o.confirmed?'':'<small class="muted cmu-earning-status">Состав не подтверждён</small>'}</article>`).join('')||'<p class="gbu-earning-empty">Заказов ЦМУ за этот день нет.</p>'}</div>`;
  }catch(error){if(qs('#cmuEarningsDay')===body)body.textContent=error.message}
 }
 </script>"""
@@ -24900,20 +24951,57 @@ def _order_comment_in_agent_row_html(html):
     start=html.index('async function openDispatchEditor(')
     end=html.index('\nasync function openDispatchCrew(',start)
     part=html[start:end]
-    part=part.replace("  preference.value=order?.agent_contact_preference||'';", "  preference.value='';\n  preferenceLabel.hidden=true;\n  const orderComment=form.elements.notes;\n  if(!orderComment.value.trim()&&order?.agent_contact_preference)orderComment.value=order.agent_contact_preference;\n  const orderCommentLabel=orderComment.closest('label');\n  orderCommentLabel.style.gridColumn='auto';\n  organizationInput.closest('label').after(orderCommentLabel);")
-    # Do not rely on [hidden]: the editor's label {display:grid} rule overrides
-    # the browser's default hidden styling. Keep only a nonvisual legacy input
-    # so saving still clears the migrated contact preference.
-    part=part.replace("  const preferenceLabel=document.createElement('label');\n  preferenceLabel.textContent='Пожелания по связи';\n", '')
-    part=part.replace('  preferenceLabel.hidden=true;\n', '')
-    part=part.replace("  preference.placeholder='Например: писать в Telegram';\n  preferenceLabel.append(preference);\n  organizationInput.closest('label').after(preferenceLabel);", "  preference.type='hidden';\n  form.append(preference);")
-    part=part.replace('   preferenceLabel.after(directory);', '   orderCommentLabel.after(directory);')
-    part=part.replace("    preference.value=item.comment||'';", "    if(!orderComment.value.trim())orderComment.value=item.comment||'';")
-    part=part.replace('if(!alias||oldPhone.trim()&&oldName.trim())return;', 'if(!alias)return;\n   const oldComment=orderComment.value;')
+    part=part.replace('<label class="dispatch-order-comment">Комментарий<input', '<label class="dispatch-order-comment">Комментарий к заказу<input',1)
+    part=part.replace("  preferenceLabel.textContent='Пожелания по связи';", "  preferenceLabel.textContent='Условия агента для заказа';",1)
+    anchor="  organizationInput.closest('label').after(preferenceLabel);"
+    replacement=r'''  const conditions=document.createElement('div');conditions.className='dispatch-agent-conditions';
+  conditions.append(preferenceLabel);
+  preference.placeholder='Например: 3000 ₽ за авто';
+  const conditionHint=document.createElement('small');conditionHint.textContent='Изменения — только для этого заказа.';conditions.append(conditionHint);
+  let rememberConditions=null;
+  if(state.bootstrap?.is_owner===true){
+   const rememberLabel=document.createElement('label');rememberLabel.className='dispatch-remember-agent';
+   rememberConditions=document.createElement('input');rememberConditions.type='checkbox';rememberConditions.name='remember_agent_comment';rememberConditions.checked=false;
+   rememberLabel.append(rememberConditions,document.createTextNode('Постоянно для этого агента'));conditions.append(rememberLabel);
+   const rememberHint=document.createElement('small');rememberHint.textContent='Сохранить эти условия для следующих заказов.';conditions.append(rememberHint);
+  }
+  organizationInput.closest('label').after(conditions);
+  let filledPreference='',preferenceEdited=Boolean(preference.value.trim());
+  const resetRemember=()=>{if(rememberConditions)rememberConditions.checked=false};
+  const applyAgentConditions=(value,selected=false)=>{
+   if((!order||selected)&&!preferenceEdited&&(!preference.value.trim()||preference.value===filledPreference)){
+    preference.value=filledPreference=value||'';
+   }
+  };
+  preference.addEventListener('input',()=>{preferenceEdited=true});
+  for(const field of [organizationInput,nameInput,phoneInput])field.addEventListener('input',resetRemember);'''
+    if part.count(anchor)!=1:raise RuntimeError('Agent conditions insertion not unique')
+    part=part.replace(anchor,replacement,1)
+    part=part.replace('   preferenceLabel.after(directory);','   conditions.after(directory);',1)
+    part=part.replace("    preference.value=item.comment||'';", "    resetRemember();applyAgentConditions(item.comment,true);",1)
+    part=part.replace("commentLabel.textContent='Пожелания по связи'", "commentLabel.textContent='Постоянные условия агента'",1)
+    part=part.replace("comment.placeholder='Например: писать СМС'", "comment.placeholder='Условия для следующих заказов'",1)
+    part=part.replace("save.textContent='Сохранить';save.disabled=comment.value===item.comment", "save.textContent='Сохранить для агента';save.disabled=comment.value===item.comment",1)
+    part=part.replace('if(!alias||oldPhone.trim()&&oldName.trim())return;', 'if(!alias)return;\n   const oldPreference=preference.value;',1)
     anchor="    phoneOptions.replaceChildren(...(result.phone_options||[]).map(value=>new Option(value,value)));"
-    part=part.replace(anchor,anchor+"\n    if(orderComment.value===oldComment&&!oldComment.trim()&&result.comment)orderComment.value=result.comment;",1)
+    if part.count(anchor)!=1:raise RuntimeError('Agent conditions autofill insertion not unique')
+    part=part.replace(anchor,anchor+"\n    if(preference.value===oldPreference)applyAgentConditions(result.comment);",1)
+    anchor="   generation++;phoneOptions.replaceChildren();"
+    part=part.replace(anchor,anchor+"\n   resetRemember();\n   if(!preferenceEdited&&preference.value===filledPreference){preference.value='';filledPreference=''}",1)
+    part=part.replace("const payload={...fields,", "const payload={...fields,remember_agent_comment:fields.remember_agent_comment==='on',",1)
+    # Both pieces are sent to the brigadier and copied with the order, but only
+    # the explicit checkbox writes the agent directory on an order save.
     html=html[:start]+part+html[end:]
-    return html
+    html=html.replace("'Пожелания по связи: '+clean(fields.agent_contact_preference)", "'Условия агента: '+clean(fields.agent_contact_preference)",1)
+    css=r'''<style id="dispatch-comment-scopes-style">
+#modal #dispatchEditor .dispatch-agent-conditions{min-width:0;display:grid;align-content:start;gap:3px}
+#modal #dispatchEditor .dispatch-agent-conditions>small{font-size:10px;line-height:1.2;margin:0;color:var(--muted)}
+#modal #dispatchEditor label.dispatch-remember-agent{display:flex;align-items:center;gap:5px;font-size:11px;line-height:1.2;margin:2px 0 0}
+#modal #dispatchEditor .dispatch-remember-agent>input{appearance:auto;-webkit-appearance:checkbox;flex:none;width:16px;height:16px;min-width:16px;min-height:16px;margin:0;padding:0;accent-color:var(--gold)}
+#modal #dispatchEditor .dispatch-order-comment{grid-column:1/-1}
+</style>'''
+    return html.replace('</body>',css+'</body>',1)
+
 
 INLINE_INDEX_HTML = _order_comment_in_agent_row_html(INLINE_INDEX_HTML)
 
