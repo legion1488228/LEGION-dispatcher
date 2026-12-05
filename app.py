@@ -14576,6 +14576,7 @@ class PrivateAgentEditInput(BaseModel):
     agent_name: str = Field(max_length=200)
     phone: str = Field(max_length=40)
     comment: str = Field(max_length=500)
+    permanent: StrictBool | None = None
 
 
 def private_agent_contact_key(organization, name, phone):
@@ -14604,7 +14605,7 @@ def edit_private_agent(contact_key: str, data: PrivateAgentEditInput,
     if not private_agent_phone_key(alias) or not private_agent_phone_key(name) or not phone:
         raise HTTPException(422, 'Укажите «От кого», имя и номер агента')
     save_private_agent_override(db, contact_key, alias, name, phone, False)
-    return update_private_agent_comment(contact_key, PrivateAgentCommentInput(comment=data.comment), db, user)
+    return update_private_agent_comment(contact_key, PrivateAgentCommentInput(comment=data.comment, permanent=data.permanent), db, user)
 
 
 @app.delete('/api/dispatch-board/private-agents/{contact_key}')
@@ -14638,8 +14639,15 @@ class PrivateAgentComment(Base):
     comment = Column(String(500), nullable=False)
 
 
+class PrivateAgentCommentPolicy(Base):
+    __tablename__ = 'private_agent_comment_policies'
+    contact_key = Column(String(64), primary_key=True)
+    permanent = Column(Boolean, nullable=False, default=True)
+
+
 class PrivateAgentCommentInput(BaseModel):
     comment: str = Field(max_length=500)
+    permanent: StrictBool | None = None
 
 
 @app.put('/api/dispatch-board/private-agents/{contact_key}/comment')
@@ -14654,8 +14662,14 @@ def update_private_agent_comment(contact_key: str, data: PrivateAgentCommentInpu
         INSERT INTO private_agent_comments (contact_key, comment) VALUES (:key, :comment)
         ON CONFLICT (contact_key) DO UPDATE SET comment = excluded.comment
     '''), {'key': contact_key, 'comment': comment})
+    if data.permanent is not None:
+        db.execute(text('''
+            INSERT INTO private_agent_comment_policies (contact_key, permanent) VALUES (:key, :permanent)
+            ON CONFLICT (contact_key) DO UPDATE SET permanent = excluded.permanent
+        '''), {'key': contact_key, 'permanent': data.permanent})
+    policy = db.get(PrivateAgentCommentPolicy, contact_key, populate_existing=True)
     db.commit()
-    return {'comment': comment}
+    return {'comment': comment, 'comment_permanent': bool(policy.permanent) if policy else True}
 
 
 @app.get('/api/dispatch-board/private-agents')
@@ -14679,6 +14693,7 @@ def dispatch_private_agents(db: Session = Depends(get_db), user: TelegramUser = 
             'organization': alias, 'agent_name': name, 'phone': phone,
         })
     comments = dict(db.execute(select(PrivateAgentComment.contact_key, PrivateAgentComment.comment)).all())
+    policies = dict(db.execute(select(PrivateAgentCommentPolicy.contact_key, PrivateAgentCommentPolicy.permanent)).all())
     items = {dispatch_hash(key): contact for key, contact in contacts.items()}
     overrides = private_agent_overrides(db)
     for key in overrides:
@@ -14692,7 +14707,7 @@ def dispatch_private_agents(db: Session = Depends(get_db), user: TelegramUser = 
     for key, row in overrides.items():
         if not row.deleted:
             items[key] = {'organization': row.organization, 'agent_name': row.agent_name, 'phone': row.phone}
-    items = [{**item, 'key': key, 'comment': comments.get(key, '')}
+    items = [{**item, 'key': key, 'comment': comments.get(key, ''), 'comment_permanent': policies.get(key, True)}
              for key, item in sorted(items.items(), key=lambda pair: pair[1]['organization'].casefold())]
     return JSONResponse({'items': items},
                         headers={'Cache-Control': 'private, no-store'})
@@ -14709,7 +14724,7 @@ def private_agent_phone_endpoint(name: str, phone: str = '', db: Session = Depen
         selected_phone=private_agent_phone_number(phone or found_phone)
         matches=[item for item in contacts if private_agent_phone_key(item['organization'])==private_agent_phone_key(name)
             and (not selected_phone or item['phone']==selected_phone)]
-        if len(matches)==1:comment=matches[0].get('comment','')
+        if len(matches)==1 and matches[0].get('comment_permanent', True):comment=matches[0].get('comment','')
     return JSONResponse({'phone':found_phone, 'agent_name':agent_name,'comment':comment,
         'phone_options':private_agent_phone_candidates(db,name) if not found_phone else []},headers={'Cache-Control':'private, no-store'})
 
@@ -25557,3 +25572,67 @@ def _dispatch_editor_header_date_html(html):
 </style>'''+'</body>',1)
 
 INLINE_INDEX_HTML = _dispatch_editor_header_date_html(INLINE_INDEX_HTML)
+
+def _agent_directory_header_and_policy_html(html):
+    start=html.index('async function openDispatchEditor(');end=html.index('\nasync function openDispatchCrew(',start)
+    part=html[start:end]
+    anchor="   const search=panel.querySelector('input'),results=panel.querySelector('.dispatch-private-agent-results');"
+    addition=r'''   // Keep the existing directory and editor drafts alive when opened.
+   const oldRemember=rememberConditions?.closest('label');if(oldRemember)oldRemember.remove();rememberConditions=null;
+   const optionsRow=directory.closest('.dispatch-agent-options-row');
+   if(optionsRow){optionsRow.before(directory);optionsRow.remove()}
+   toggle.textContent='Агенты';toggle.classList.add('dispatch-header-agents');
+   qs('#modal .modal-head').insertBefore(toggle,qs('#modal .dispatch-header-date')||qs('#closeModal'));
+'''
+    if part.count(anchor)!=1:raise RuntimeError('Directory header anchor missing')
+    part=part.replace(anchor,addition+anchor,1)
+    part=part.replace('applyAgentConditions(item.comment,true)',"applyAgentConditions(item.comment_permanent===false?'':item.comment,true)",1)
+    part=part.replace('   const commentDrafts=new Map();','   const commentDrafts=new Map(),policyDrafts=new Map();',1)
+    part=part.replace('      commentDrafts.delete(item.key);','      commentDrafts.delete(item.key);policyDrafts.delete(item.key);',1)
+    anchor="     const save=document.createElement('button');save.type='button';save.className='secondary';"
+    addition=r'''     const permanentLabel=document.createElement('label');permanentLabel.className='agent-card-permanent';
+     const permanent=document.createElement('input');permanent.type='checkbox';permanent.checked=policyDrafts.get(item.key)??(item.comment_permanent!==false);
+     permanentLabel.append(permanent,document.createTextNode('Постоянно для агента'));
+'''
+    if part.count(anchor)!=1:raise RuntimeError('Agent comment save anchor missing')
+    part=part.replace(anchor,addition+anchor,1)
+    part=part.replace("save.disabled=comment.value===item.comment", "save.disabled=comment.value===item.comment&&permanent.checked===(item.comment_permanent!==false)")
+    anchor="     comment.onkeydown=event=>"
+    part=part.replace(anchor,"     permanent.onchange=()=>{policyDrafts.set(item.key,permanent.checked);save.disabled=comment.value===item.comment&&permanent.checked===(item.comment_permanent!==false)};\n"+anchor,1)
+    part=part.replace('body:JSON.stringify({comment:comment.value})','body:JSON.stringify({comment:comment.value,permanent:permanent.checked})',1)
+    part=part.replace('save.disabled=true;comment.disabled=true;', 'save.disabled=true;comment.disabled=true;permanent.disabled=true;',1)
+    part=part.replace('item.comment=saved.comment;commentDrafts.delete(item.key);comment.value=item.comment;', 'item.comment=saved.comment;item.comment_permanent=saved.comment_permanent;commentDrafts.delete(item.key);policyDrafts.delete(item.key);comment.value=item.comment;permanent.checked=item.comment_permanent!==false;',1)
+    part=part.replace('finally{comment.disabled=false;', 'finally{comment.disabled=false;permanent.disabled=false;',1)
+    part=part.replace('entry.append(card,commentLabel,save)', 'entry.append(card,commentLabel,permanentLabel,save)',1)
+    html=html[:start]+part+html[end:]
+    # The standalone directory edits the same saved per-contact policy.
+    start=html.index('async function openPrivateAgentDirectory(') if 'async function openPrivateAgentDirectory(' in html else -1
+    # Locate the management renderer by its unique fields declaration instead.
+    anchor="const fields=[['organization','От кого'],['agent_name','Имя агента'],['phone','Номер агента'],['comment','Пожелания по связи']];"
+    if html.count(anchor)==1:
+        html=html.replace(anchor,anchor.replace('Пожелания по связи','Условия агента'),1)
+        anchor="   if(edit){\n    const fieldsPanel=document.createElement('div');"
+        addition=r'''   const policyLabel=document.createElement('label');policyLabel.className='agent-card-permanent';
+   const policy=document.createElement('input');policy.type='checkbox';policy.checked=item.comment_permanent!==false;policy.disabled=!edit;
+   policyLabel.append(policy,document.createTextNode('Постоянно для агента'));card.prepend(policyLabel);
+'''
+        if html.count(anchor)!=1:raise RuntimeError('Management policy anchor missing')
+        html=html.replace(anchor,addition+anchor,1)
+        html=html.replace("    write('PUT',values);", "    values.permanent=policy.checked;values.comment_permanent=policy.checked;\n    write('PUT',values);",1)
+    css=r'''<style id="dispatch-agents-in-header">
+#modal:has(#dispatchEditor)>.modal-head{gap:5px}
+#modal .dispatch-header-agents{flex:none;min-height:28px;padding:4px 7px;font-size:10px;border-radius:9px;font-weight:650}
+#modal #dispatchEditor .dispatch-private-agents:has(#dispatchPrivateAgentList[hidden]){display:none!important}
+#modal #dispatchEditor .dispatch-private-agents{grid-column:1/-1}
+#modal #dispatchEditor .dispatch-editor-fields{gap:4px 7px}
+#modal .agent-card-permanent{display:flex!important;align-items:center;gap:6px;min-height:30px;font-size:12px;line-height:1.2}
+#modal .agent-card-permanent input[type=checkbox]{appearance:auto;-webkit-appearance:checkbox;flex:none;width:16px!important;height:16px!important;min-height:16px!important;min-width:16px!important;margin:0;padding:0!important;accent-color:var(--gold)}
+@media(max-width:360px){
+ #modal:has(#dispatchEditor)>.modal-head>h3{font-size:14px}
+ #modal:has(#dispatchEditor)>.modal-head>.dispatch-header-date{font-size:10px}
+ #modal .dispatch-header-agents{font-size:9px;padding:4px 5px}
+}
+</style>'''
+    return html.replace('</body>',css+'</body>',1)
+
+INLINE_INDEX_HTML = _agent_directory_header_and_policy_html(INLINE_INDEX_HTML)
