@@ -25636,3 +25636,52 @@ def _agent_directory_header_and_policy_html(html):
     return html.replace('</body>',css+'</body>',1)
 
 INLINE_INDEX_HTML = _agent_directory_header_and_policy_html(INLINE_INDEX_HTML)
+
+def _dispatch_editor_fit_page_html(html):
+    start=html.index('async function openDispatchEditor(');end=html.index('\nasync function openDispatchCrew(',start)
+    part=html[start:end].replace("toggle.textContent='Агенты'", "toggle.textContent='Частные агенты'",1)
+    html=html[:start]+part+html[end:]
+    start=html.index('function installDispatchEditorViewport(');end=html.index('\n}',start)+2
+    part=html[start:end]
+    anchor="  modal.classList.toggle('order-editor-compact',height<600);"
+    if part.count(anchor)!=1:raise RuntimeError('Viewport sizing anchor not found')
+    part=part.replace(anchor,anchor+'\n  fitDispatchEditorOnePage(form,height);',1)
+    part=part.replace(' update();\n disposeDispatchEditorViewport=', ' update();schedule();\n disposeDispatchEditorViewport=',1)
+    html=html[:start]+part+html[end:]
+    extra=r'''<script>
+function fitDispatchEditorOnePage(form,height){
+ const source=form.querySelector(':scope>.private-source-text'),fields=form.querySelector('.dispatch-editor-fields');
+ if(!source||!fields)return;
+ source.style.maxHeight='';
+ // Keep every input accessible on short screens and with the keyboard open.
+ // Only the source preview shrinks; its complete text remains scrollable.
+ if(height<600||form.querySelector('#dispatchPrivateAgentList:not([hidden])'))return;
+ const overflow=Math.max(0,fields.scrollHeight-fields.clientHeight);
+ if(overflow>1)source.style.maxHeight=Math.max(64,Math.floor(source.getBoundingClientRect().height-overflow-2))+'px';
+}
+</script><style id="dispatch-fit-page-spacing">
+#modal:has(#dispatchEditor)>.modal-head>h3{flex:0 1 auto;font-size:16px}
+#modal:has(#dispatchEditor)>.modal-head>.dispatch-header-agents{margin-inline:auto;min-width:0;max-width:112px;padding:4px 6px;font-size:10px;line-height:1.15;white-space:normal;text-align:center}
+#modal:has(#dispatchEditor)>.modal-head>.dispatch-header-date{font-size:11px}
+#modal #dispatchEditor .dispatch-editor-fields{gap:3px 6px;padding-bottom:3px;scroll-padding-bottom:3px}
+#modal #dispatchEditor .dispatch-editor-fields>label,
+#modal #dispatchEditor .dispatch-agent-conditions>label{font-size:11px;gap:1px;line-height:1.15}
+#modal #dispatchEditor .dispatch-editor-fields input:not([type=checkbox]),
+#modal #dispatchEditor .dispatch-editor-fields select{height:32px;min-height:32px;padding:3px 7px;line-height:1.15;font-size:16px}
+#modal #dispatchEditor .dispatch-route-title{font-size:13px;line-height:1.2;margin:1px 0 0}
+#modal #dispatchEditor .dispatch-route-field{gap:4px}
+#modal #dispatchEditor .dispatch-editor-actions{gap:3px 5px;padding-top:3px}
+#modal #dispatchEditor .dispatch-editor-actions .dispatch-crew-status{margin:0;font-size:11px;line-height:1.2}
+#modal #dispatchEditor .dispatch-editor-actions button,
+#modal #dispatchEditor .dispatch-editor-actions button[type=submit]{min-height:32px;padding:5px 8px;line-height:1.15;font-size:12px;margin:0}
+#modal #dispatchEditor [data-plan-error]:empty{display:none}
+#modal #dispatchEditor .private-source-content{line-height:1.25}
+@media(max-width:360px){
+ #modal:has(#dispatchEditor)>.modal-head>h3{font-size:13px}
+ #modal:has(#dispatchEditor)>.modal-head>.dispatch-header-date{font-size:9px}
+ #modal:has(#dispatchEditor)>.modal-head>.dispatch-header-agents{font-size:9px;padding:3px 4px;max-width:85px}
+}
+</style>'''
+    return html.replace('</body>',extra+'</body>',1)
+
+INLINE_INDEX_HTML = _dispatch_editor_fit_page_html(INLINE_INDEX_HTML)
