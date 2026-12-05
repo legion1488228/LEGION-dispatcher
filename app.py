@@ -25493,3 +25493,33 @@ INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>', r'''<style id="dispatch
 </style>'''+'</body>', 1)
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace("preferenceLabel.textContent='Условия агента для заказа'", "preferenceLabel.textContent='Условия агента'", 1)
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace("preference.placeholder='Например: 3000 ₽ за авто'", "preference.placeholder='Условия этого заказа'", 1)
+
+def _compact_agent_options_row_html(html):
+    start=html.index('async function openDispatchEditor(')
+    end=html.index('\nasync function openDispatchCrew(',start)
+    part=html[start:end]
+    anchor='   conditions.after(directory);'
+    replacement=r'''   const agentOptions=document.createElement('div');agentOptions.className='dispatch-agent-options-row';
+   conditions.after(agentOptions);agentOptions.append(directory);
+   if(rememberConditions){
+    const rememberLabel=rememberConditions.closest('label');
+    rememberLabel.lastChild.textContent='Постоянно для агента';
+    agentOptions.append(rememberLabel);
+   }'''
+    if part.count(anchor)!=1:raise RuntimeError('Agent options row anchor not unique')
+    part=part.replace(anchor,replacement,1)
+    html=html[:start]+part+html[end:]
+    return html.replace('</body>',r'''<style id="dispatch-tight-agent-options">
+#modal #dispatchEditor .dispatch-editor-fields{gap:5px 7px}
+#modal #dispatchEditor .dispatch-agent-conditions{gap:0}
+#modal #dispatchEditor .dispatch-agent-options-row{grid-column:1/-1;display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px;align-items:center;margin:0}
+#modal #dispatchEditor .dispatch-agent-options-row>.dispatch-private-agents{grid-column:auto;min-width:0}
+#modal #dispatchEditor .dispatch-agent-options-row label.dispatch-remember-agent{margin:0;padding:0;min-height:30px;align-items:center;font-size:11px}
+#modal #dispatchEditor .dispatch-agent-options-row .dispatch-private-agents>button{min-height:30px;padding:4px 8px;font-size:11px}
+#modal #dispatchEditor .dispatch-agent-options-row:has(#dispatchPrivateAgentList:not([hidden])){grid-template-columns:minmax(0,1fr)}
+#modal #dispatchEditor .dispatch-editor-fields>label{gap:2px}
+#modal #dispatchEditor .dispatch-form-day{margin:0;line-height:1.15}
+#modal #dispatchEditor .dispatch-route-title{margin:1px 0 0}
+</style>'''+'</body>',1)
+
+INLINE_INDEX_HTML = _compact_agent_options_row_html(INLINE_INDEX_HTML)
