@@ -24649,6 +24649,19 @@ INLINE_INDEX_HTML = _telegram_scroll_gesture_html(INLINE_INDEX_HTML)
 
 
 # Append CMU in storage; legacy GBU/cash numeric cell keys never move.
+def cmu_earnings_brigadier(db, order, card, saved):
+    # Confirmed payroll keeps its historical foreman even after crew changes.
+    if saved:
+        leader = next((p for p in saved.get('crew', []) if p.get('role') == 'brigadier'), None)
+        if leader and leader.get('name'):
+            return leader['name']
+    leader = next((a.employee for a in dispatch_assignments(db, order)
+                   if a.role == 'brigadier' and a.employee is not None), None)
+    if leader is not None:
+        return _employee_dict(leader)['display_name']
+    return getattr(card, 'full_name', '') or 'Бригадир не назначен'
+
+
 def cmu_earnings_month(db, month):
     start=date.fromisoformat(month+'-01')
     end=start.replace(year=start.year+1,month=1) if start.month==12 else start.replace(month=start.month+1)
@@ -24664,6 +24677,7 @@ def cmu_earnings_month(db, month):
         salary=(sum(int(p['amount']) for p in saved['crew'])+int(saved.get('external_member_count') or 0)*cmu_staff_pay(saved['category'],False)
             if saved else cmu_staff_pay(order.category,True)+(order.team_size-1)*cmu_staff_pay(order.category,False))
         items.append({'id':order.id,'date':order.work_date.isoformat(),'surname':order.deceased_name,
+            'brigadier':cmu_earnings_brigadier(db, order, card, saved),
             'category':order.category,'team_size':order.team_size,'revenue':price*100,'salary':salary*100,
             'amount':(price-salary)*100,'confirmed':bool(saved)})
     return items
@@ -24734,6 +24748,7 @@ def _cmu_earnings_column_html(html):
 #personalGrid .cmu-earnings-table .personal-column{width:100%!important;max-width:100%!important;min-width:0;padding:2px 0!important;font-size:inherit}
 #personalGrid .cmu-earnings-table .personal-cell{width:100%;min-width:0;padding:2px 0!important;font-size:inherit;white-space:nowrap;letter-spacing:-.25px}
 #personalGrid .cmu-earnings-table .personal-total td{font-size:clamp(7.5px,2.35vw,11px);letter-spacing:-.3px}
+#cmuEarningsDay .cmu-earning-surname{margin:0;font-size:10px;line-height:1.2;overflow-wrap:anywhere}
 #cmuEarningsDay .cmu-earning-label{font-size:9px;color:var(--muted);line-height:1.1;margin:0}
 #cmuEarningsDay .cmu-earning-field{display:flex;align-items:center;box-sizing:border-box;min-width:0;min-height:32px;padding:3px 4px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text);font-size:16px;line-height:1.15;overflow-wrap:anywhere}
 #cmuEarningsDay .cmu-earning-details{display:grid;gap:3px;margin:0;font-size:10px;line-height:1.2;font-variant-numeric:tabular-nums}
@@ -24748,7 +24763,7 @@ async function openCmuEarningsDay(day,resume){
  try{const data=await api('/api/personal-cmu-day/'+day);if(qs('#cmuEarningsDay')!==body)return;
  const money=value=>cabinetMoney(value/100);
  const categories={standard:'Стандарт',vip:'ВИП',elite:'Элит'},shortCategories={standard:'Ст',vip:'В',elite:'Э'};
- body.innerHTML=`<h3 style="text-align:right">Итого: ${money(data.total)} ₽</h3><p class="muted">Доход рассчитывается автоматически.</p><div class="gbu-earning-grid">${data.items.map((o,index)=>`<article class="gbu-earning-card"><b>${index+1}. ${esc(o.surname||'Без фамилии')}</b><span class="cmu-earning-label">Категория и состав</span><div class="cmu-earning-field" title="${esc(categories[o.category]||o.category)} · ${o.team_size} чел.">${esc(shortCategories[o.category]||o.category)}${o.team_size}</div><span class="cmu-earning-label">Доход, ₽ · Авто</span><strong class="cmu-earning-field">${money(o.amount)}</strong></article>`).join('')||'<p class="gbu-earning-empty">Заказов ЦМУ за этот день нет.</p>'}</div>`;
+ body.innerHTML=`<h3 style="text-align:right">Итого: ${money(data.total)} ₽</h3><p class="muted">Доход рассчитывается автоматически.</p><div class="gbu-earning-grid">${data.items.map((o,index)=>`<article class="gbu-earning-card"><b>${index+1}. ${esc(o.brigadier||'Бригадир не назначен')}</b><small class="cmu-earning-surname muted">Ум: ${esc(o.surname||'Без фамилии')}</small><span class="cmu-earning-label">Категория и состав</span><div class="cmu-earning-field" title="${esc(categories[o.category]||o.category)} · ${o.team_size} чел.">${esc(shortCategories[o.category]||o.category)}${o.team_size}</div><span class="cmu-earning-label">Доход, ₽ · Авто</span><strong class="cmu-earning-field">${money(o.amount)}</strong></article>`).join('')||'<p class="gbu-earning-empty">Заказов ЦМУ за этот день нет.</p>'}</div>`;
  }catch(error){if(qs('#cmuEarningsDay')===body)body.textContent=error.message}
 }
 </script>"""
@@ -25456,3 +25471,25 @@ INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>', r'''<style id="dispatch
 #modal #dispatchEditor .dispatch-arrival-hint{margin:0;font-size:10px;line-height:1.2}
 #modal #dispatchEditor .dispatch-order-comment{margin-top:2px}
 </style>'''+'</body>', 1)
+
+# Agent alias and order-specific conditions share one aligned row.
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace('</body>', r'''<style id="dispatch-agent-row-source-room">
+#modal #dispatchEditor .dispatch-editor-fields:has(>.dispatch-agent-conditions)>label:has(>[name=organization]){grid-column:auto;align-self:start;align-content:start}
+#modal #dispatchEditor .dispatch-agent-conditions{grid-column:auto;align-self:start;align-content:start;border:0;border-radius:0;padding:0;background:transparent;gap:4px}
+#modal #dispatchEditor .dispatch-agent-conditions>label:first-child{min-width:0;align-content:start}
+#modal #dispatchEditor label.dispatch-remember-agent{align-items:flex-start;min-height:24px;padding-top:2px;font-size:10px;line-height:1.3}
+#modal #dispatchEditor .dispatch-remember-agent>input{margin-top:0;flex-shrink:0}
+#modal #dispatchEditor>.private-source-text{height:auto;min-height:0;max-height:min(34dvh,230px);margin:0 0 4px}
+#modal #dispatchEditor .private-source-toolbar{padding:3px 5px;gap:4px}
+#modal #dispatchEditor .private-source-toolbar>b{font-size:11px}
+#modal #dispatchEditor .private-source-toolbar button{min-height:26px;padding:3px 6px;font-size:10px}
+#modal #dispatchEditor .private-source-content{flex:0 1 auto;max-height:min(28dvh,190px);padding:3px 7px 6px;font-size:12px;line-height:1.35}
+#modal #dispatchEditor .private-source-content p{margin:3px 0;padding-top:3px}
+#modal #dispatchEditor .private-source-content p:first-child{margin-top:0;padding-top:0}
+@media(max-height:600px){
+ #modal #dispatchEditor>.private-source-text{max-height:120px}
+ #modal #dispatchEditor .private-source-content{max-height:84px}
+}
+</style>'''+'</body>', 1)
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace("preferenceLabel.textContent='Условия агента для заказа'", "preferenceLabel.textContent='Условия агента'", 1)
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace("preference.placeholder='Например: 3000 ₽ за авто'", "preference.placeholder='Условия этого заказа'", 1)
