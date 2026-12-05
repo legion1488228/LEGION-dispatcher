@@ -25730,3 +25730,60 @@ function privateAgentSummaryHtml(item){
     return html.replace('</body>',extra+'</body>',1)
 
 INLINE_INDEX_HTML = _private_agent_cards_redesign_html(INLINE_INDEX_HTML)
+
+def _dispatch_crew_fixed_action_html(html):
+    start=html.index('async function openDispatchCrew(');end=html.index('\nconst dispatchOriginalNumbers=',start)
+    part=html[start:end]
+    anchor=' root.innerHTML=`<p>Шаг ${step} из 2'
+    if part.count(anchor)!=1:raise RuntimeError('Crew picker render anchor missing')
+    part=part.replace(anchor," const previousCrewStep=root.dataset.pickerStep,crewScrollTop=root.querySelector('.dispatch-crew-scroll')?.scrollTop||0;\n"+anchor,1)
+    anchor=" const copySelect=qs('[data-copy-crew-source]',root),copyButton=qs('[data-copy-crew]',root);"
+    if part.count(anchor)!=1:raise RuntimeError('Crew picker toolbar insertion anchor missing')
+    part=part.replace(anchor," structureDispatchCrewPicker(root,step);\n if(previousCrewStep===String(step))root.querySelector('.dispatch-crew-scroll').scrollTop=crewScrollTop;\n if(!photoHost)qs('#modal .modal-head h3').textContent=step===1?'Выберите бригадира':'Выберите сотрудников';\n"+anchor,1)
+    html=html[:start]+part+html[end:]
+    extra=r'''<script>
+function structureDispatchCrewPicker(root,step){
+ const action=root.querySelector('[data-plan-next]'),count=root.querySelector('[data-plan-selected]'),error=root.querySelector('[data-plan-error]');
+ const toolbar=document.createElement('section');toolbar.className='dispatch-crew-toolbar';toolbar.setAttribute('aria-label','Назначение состава');
+ const context=root.firstElementChild;context.classList.add('dispatch-crew-context');
+ toolbar.append(context,count,action,error);
+ const scroll=document.createElement('div');scroll.className='dispatch-crew-scroll';scroll.setAttribute('role','region');scroll.setAttribute('aria-label','Список сотрудников');
+ scroll.append(...Array.from(root.children));root.replaceChildren(toolbar,scroll);root.dataset.pickerStep=String(step);
+ count.setAttribute('aria-live','polite');
+}
+</script><style id="dispatch-crew-fixed-toolbar-style">
+#modal:has(#dispatchCrew){display:flex;flex-direction:column;overflow:hidden;top:8px;bottom:auto;height:calc(100dvh - 16px);max-height:calc(100dvh - 16px);padding:10px}
+#modal:has(#dispatchCrew)>.modal-head{position:static;flex:none;min-height:32px;margin:0 0 6px;padding:0;gap:8px}
+#modal:has(#dispatchCrew)>.modal-head::before{display:none}
+#modal:has(#dispatchCrew)>.modal-head h3{margin:0;font-size:19px;line-height:1.2}
+#modal:has(#dispatchCrew)>.modal-head .close-btn{width:32px;height:32px;min-height:32px;padding:0}
+#dispatchCrew{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;max-height:calc(100dvh - 75px)}
+#dispatchCrew .dispatch-crew-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:5px 8px;flex:none;padding:0 0 8px;margin:0 0 6px;border-bottom:1px solid var(--line);background:var(--panel)}
+#dispatchCrew .dispatch-crew-context{margin:0;font-size:11px;line-height:1.2;color:var(--muted)}
+#dispatchCrew .dispatch-crew-toolbar [data-plan-selected]{margin:0;font-size:11px;line-height:1.2;font-weight:650}
+#dispatchCrew .dispatch-crew-toolbar [data-plan-next]{grid-column:1/-1;width:100%;margin:0;min-height:40px;padding:9px 12px;font-size:14px;line-height:1.2;border-radius:11px}
+#dispatchCrew .dispatch-crew-toolbar [data-plan-error]{grid-column:1/-1;margin:0;color:var(--red);font-size:12px;line-height:1.3}
+#dispatchCrew .dispatch-crew-toolbar [data-plan-error]:empty{display:none}
+#dispatchCrew .dispatch-crew-scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;-webkit-overflow-scrolling:touch;padding:0 2px 8px;scroll-padding-top:50px}
+#dispatchCrew .dispatch-crew-scroll>p{margin:3px 0 8px;font-size:12px;line-height:1.3}
+#dispatchCrew [data-plan-back]{min-height:28px;padding:4px 8px;font-size:11px}
+#dispatchCrew .dispatch-copy-crew{gap:6px;padding:7px;margin:0 0 8px;border-radius:10px}
+#dispatchCrew .dispatch-copy-crew label{font-size:11px;min-width:0}
+#dispatchCrew .dispatch-copy-crew select{width:100%;min-width:0;height:32px;font-size:12px}
+#dispatchCrew .dispatch-copy-crew button{font-size:11px;min-height:32px;padding:5px 8px}
+#dispatchCrew [data-plan-find]{position:sticky;top:0;z-index:3;display:block;width:100%;min-height:38px;margin:0 0 6px;padding:8px 10px;background:var(--panel);border:1px solid var(--line);border-radius:11px;font-size:16px;box-sizing:border-box}
+#dispatchCrew .dispatch-ready-hint{display:block;font-size:10px;line-height:1.25;margin:0 0 7px;color:var(--muted)}
+#dispatchCrew .dispatch-leaders,#dispatchCrew .dispatch-people{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;align-items:stretch}
+#dispatchCrew .dispatch-choice{display:grid;grid-template-columns:minmax(0,1fr) 18px;align-content:start;align-items:start;gap:4px;position:relative;min-width:0;min-height:78px;margin:0;padding:7px;border:1px solid var(--line);border-radius:10px;background:var(--panel);box-sizing:border-box}
+#dispatchCrew .dispatch-choice-person{display:grid;gap:2px;min-width:0;line-height:1.2;overflow-wrap:anywhere;font-size:12px}
+#dispatchCrew .dispatch-choice-person small{font-size:10px;line-height:1.2;color:var(--muted)}
+#dispatchCrew .dispatch-choice>input{position:static;width:18px;height:18px;min-width:18px;min-height:18px;margin:1px 0 0;padding:0;accent-color:var(--gold)}
+#dispatchCrew .dispatch-choice:has(>input:checked){border-color:var(--gold);background:color-mix(in srgb,var(--gold) 10%,var(--panel))}
+#dispatchCrew .dispatch-choice:has(>input:disabled):not(:has(>input:checked)){opacity:.55}
+#dispatchCrew .dispatch-choice>button{grid-column:1/-1;position:static;width:100%;min-height:27px;margin:3px 0 0;padding:4px 3px;font-size:10px;line-height:1.15;border-radius:7px}
+#dispatchCrew .dispatch-choice[hidden]{display:none!important}
+#dispatchCrew .dispatch-external-crew{margin-top:10px;padding:8px;border:1px solid var(--line);border-radius:10px}
+</style>'''
+    return html.replace('</body>',extra+'</body>',1)
+
+INLINE_INDEX_HTML = _dispatch_crew_fixed_action_html(INLINE_INDEX_HTML)
