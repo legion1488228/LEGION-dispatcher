@@ -25787,3 +25787,73 @@ function structureDispatchCrewPicker(root,step){
     return html.replace('</body>',extra+'</body>',1)
 
 INLINE_INDEX_HTML = _dispatch_crew_fixed_action_html(INLINE_INDEX_HTML)
+
+def _agent_cards_click_and_remove_html(html):
+    start=html.index('async function openPrivateAgentManagement(');end=html.index('\n}',start)+2
+    part=html[start:end]
+    old='''    +`<div class="private-agent-actions"><button type="button" data-agent-edit>${edit?'Сохранить':'Изменить'}</button><button type="button" data-agent-remove>${edit?'Отмена':'Удалить'}</button></div>`;'''
+    new='''    +(edit?'<div class="private-agent-actions"><button type="button" data-agent-edit>Сохранить</button><button type="button" data-agent-remove>Отмена</button><button type="button" class="agent-delete-inside" data-agent-delete-inside>Удалить карточку</button></div>':`<button type="button" class="agent-card-delete" data-agent-remove aria-label="Удалить карточку ${esc(item.organization)}" title="Удалить карточку">×</button>`);'''
+    if part.count(old)!=1:raise RuntimeError('Agent view actions missing')
+    part=part.replace(old,new,1)
+    part=part.replace("const editButton=qs('[data-agent-edit]',card),remove=qs('[data-agent-remove]',card);", "const editButton=qs('[data-agent-edit]',card)||document.createElement('button'),remove=qs('[data-agent-remove]',card);",1)
+    part=part.replace('if(values)finishEdit();else render();', 'if(values||edit)finishEdit();else render();',1)
+    old="""   remove.onclick=()=>{
+    if(edit){finishEdit();return}
+    if(confirm('Удалить контакт из справочника? Старые заказы сохранятся.'))write('DELETE');
+   };"""
+    new=r'''   const requestRemoval=async event=>{
+    event?.preventDefault();event?.stopPropagation();
+    const trigger=event?.currentTarget||remove;if(trigger.disabled)return;
+    trigger.disabled=true;
+    try{if(await confirmPrivateAgentRemoval(item)){if(live())await write('DELETE')}}
+    finally{trigger.disabled=false}
+   };
+   if(edit){
+    remove.onclick=()=>finishEdit();
+    qs('[data-agent-delete-inside]',card).onclick=requestRemoval;
+   }else{
+    remove.onclick=requestRemoval;
+    card.tabIndex=0;card.setAttribute('role','button');card.setAttribute('aria-label','Открыть карточку '+item.organization);
+    card.onclick=event=>{if(!event.target.closest('button'))editButton.click()};
+    card.onkeydown=event=>{if(event.target===card&&(event.key==='Enter'||event.key===' ')){event.preventDefault();editButton.click()}};
+   }'''
+    if part.count(old)!=1:raise RuntimeError('Agent deletion handler missing')
+    part=part.replace(old,new,1)
+    html=html[:start]+part+html[end:]
+    extra=r'''<script>
+function confirmPrivateAgentRemoval(item){
+ return new Promise(resolve=>{
+  const dialog=document.createElement('dialog');dialog.className='agent-delete-confirm';dialog.setAttribute('aria-labelledby','agent-delete-confirm-title');
+  const title=document.createElement('h3');title.id='agent-delete-confirm-title';title.textContent='Удалить карточку?';
+  const message=document.createElement('p');message.textContent='Точно ли хотите удалить карточку «'+(item.organization||item.agent_name||'Агент')+'»?';
+  const actions=document.createElement('div'),no=document.createElement('button'),yes=document.createElement('button');actions.className='agent-delete-confirm-actions';
+  no.type=yes.type='button';no.className='secondary';yes.className='agent-delete-yes';no.textContent='Нет';yes.textContent='Да';
+  no.onclick=()=>dialog.close('no');yes.onclick=()=>dialog.close('yes');actions.append(no,yes);dialog.append(title,message,actions);document.body.append(dialog);
+  dialog.addEventListener('keydown',event=>event.stopPropagation());
+  dialog.addEventListener('click',event=>{if(event.target!==dialog)return;const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.close('no')});
+  dialog.addEventListener('close',()=>{const confirmed=dialog.returnValue==='yes';dialog.remove();resolve(confirmed)},{once:true});
+  dialog.showModal();no.focus({preventScroll:true});
+ });
+}
+</script><style id="agent-cards-aligned-clickable">
+#privateAgentManagement:not([data-editing]) article{position:relative;cursor:pointer;grid-row:auto!important;align-self:stretch}
+#privateAgentManagement:not([data-editing]) article:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+#privateAgentManagement .agent-card-heading{padding-right:20px}
+#privateAgentManagement .agent-card-delete{position:absolute;top:5px;right:5px;display:grid;place-items:center;min-width:28px;width:28px;min-height:28px;height:28px;padding:0;margin:0;border:0;border-radius:7px;background:transparent;color:var(--red);font-size:23px;line-height:1;z-index:1;cursor:pointer}
+#privateAgentManagement .agent-card-delete:hover{background:color-mix(in srgb,var(--red) 10%,transparent)}
+@supports(grid-template-rows:subgrid){
+ #privateAgentManagement:not([data-editing]) article{display:grid!important;grid-row:span 3!important;grid-template-rows:subgrid!important;gap:8px;align-content:stretch}
+}
+#privateAgentManagement[data-editing] .private-agent-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+#privateAgentManagement[data-editing] .agent-delete-inside{grid-column:1/-1;color:var(--red);min-height:34px}
+.agent-delete-confirm{box-sizing:border-box;width:min(340px,calc(100vw - 32px));height:auto;max-height:calc(100dvh - 32px);padding:18px;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:0 12px 50px #0005}
+.agent-delete-confirm::backdrop{background:#0007}
+.agent-delete-confirm h3{margin:0 0 10px;font-size:19px;line-height:1.2}
+.agent-delete-confirm p{margin:0 0 16px;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.agent-delete-confirm-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.agent-delete-confirm-actions button{min-height:40px;padding:8px;border-radius:10px;font-size:15px}
+.agent-delete-yes{background:var(--red);color:var(--panel);border:0;font-weight:700}
+</style>'''
+    return html.replace('</body>',extra+'</body>',1)
+
+INLINE_INDEX_HTML = _agent_cards_click_and_remove_html(INLINE_INDEX_HTML)
