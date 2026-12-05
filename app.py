@@ -25523,3 +25523,37 @@ def _compact_agent_options_row_html(html):
 </style>'''+'</body>',1)
 
 INLINE_INDEX_HTML = _compact_agent_options_row_html(INLINE_INDEX_HTML)
+
+def _dispatch_editor_header_date_html(html):
+    start=html.index('async function openDispatchEditor(')
+    end=html.index('\nasync function openDispatchCrew(',start)
+    part=html[start:end]
+    anchor=' installDispatchEditorViewport(form);'
+    replacement=r''' const oldDate=form.querySelector('.dispatch-form-day');
+ const headerDate=document.createElement('time');headerDate.className='dispatch-header-date';headerDate.dateTime=day;
+ const dateText=new Intl.DateTimeFormat('ru-RU',{weekday:'long',day:'2-digit',month:'2-digit',timeZone:'Europe/Moscow'}).format(new Date(day+'T12:00:00+03:00'));
+ headerDate.textContent=dateText.charAt(0).toUpperCase()+dateText.slice(1);
+ qs('#modal .modal-head').insertBefore(headerDate,qs('#closeModal'));
+ if(oldDate)oldDate.remove();
+ installDispatchEditorViewport(form);'''
+    if part.count(anchor)!=1:raise RuntimeError('Editor date insertion anchor missing')
+    part=part.replace(anchor,replacement,1)
+    part=part.replace('📸 Подача авто','Подача (-30 минут)',1)
+    hint='<small class="dispatch-arrival-hint">Подача автоматически за 30 минут до выдачи.</small>'
+    if part.count(hint)!=1:raise RuntimeError('Arrival explanatory text missing')
+    part=part.replace(hint,'',1)
+    html=html[:start]+part+html[end:]
+    return html.replace('</body>',r'''<style id="dispatch-header-date-and-options-align">
+#modal #dispatchEditor .dispatch-agent-options-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+#modal #dispatchEditor .dispatch-agent-options-row>.dispatch-private-agents{grid-column:1}
+#modal #dispatchEditor .dispatch-agent-options-row>label.dispatch-remember-agent{grid-column:2;min-width:0;font-size:10px;line-height:1.25}
+#modal #dispatchEditor .dispatch-agent-options-row:has(#dispatchPrivateAgentList:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
+#modal #dispatchEditor .dispatch-agent-options-row:has(#dispatchPrivateAgentList:not([hidden]))>.dispatch-private-agents{grid-column:1/-1}
+#modal:has(#dispatchEditor)>.modal-head{display:flex;align-items:center;gap:7px;min-height:34px;margin-bottom:5px;flex-wrap:nowrap}
+#modal:has(#dispatchEditor)>.modal-head::before{display:none}
+#modal:has(#dispatchEditor)>.modal-head>h3{flex:1;min-width:0;margin:0;font-size:17px;line-height:1.2}
+#modal:has(#dispatchEditor)>.modal-head>.dispatch-header-date{flex:none;font-size:12px;line-height:1.2;font-weight:750;white-space:nowrap;color:var(--text)}
+#modal:has(#dispatchEditor)>.modal-head>.close-btn{flex:none;width:30px;height:30px;min-height:30px;margin:0;padding:0}
+</style>'''+'</body>',1)
+
+INLINE_INDEX_HTML = _dispatch_editor_header_date_html(INLINE_INDEX_HTML)
