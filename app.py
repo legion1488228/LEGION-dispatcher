@@ -25685,3 +25685,48 @@ function fitDispatchEditorOnePage(form,height){
     return html.replace('</body>',extra+'</body>',1)
 
 INLINE_INDEX_HTML = _dispatch_editor_fit_page_html(INLINE_INDEX_HTML)
+
+def _private_agent_cards_redesign_html(html):
+    start=html.index('async function openPrivateAgentManagement(');end=html.index('\n}',start)+2
+    part=html[start:end]
+    a=part.index('   card.innerHTML=fields.map(');b=part.index('    +`<div class="private-agent-actions">',a)
+    part=part[:a]+r'''   card.innerHTML=(edit?fields.map(([key,label])=>`<label>${label}<input name="${key}" value="${esc(item[key])}" ${key==='phone'?'type="tel"':''}></label>`).join(''):privateAgentSummaryHtml(item))
+'''+part[b:]
+    anchor="policyLabel.append(policy,document.createTextNode('Постоянно для агента'));card.prepend(policyLabel);"
+    if part.count(anchor)!=1:raise RuntimeError('Agent card policy anchor not unique')
+    part=part.replace(anchor,"policyLabel.append(policy,document.createTextNode('Постоянно для агента'));if(edit)card.prepend(policyLabel);",1)
+    html=html[:start]+part+html[end:]
+    extra=r'''<script>
+function privateAgentSummaryHtml(item){
+ const digits=String(item.phone||'').replace(/\D/g,'');
+ const phone=digits.length===11?`${digits[0]} (${digits.slice(1,4)}) ${digits.slice(4,7)}-${digits.slice(7,9)}-${digits.slice(9)}`:item.phone||'Телефон не указан';
+ const comment=String(item.comment||'').trim();
+ return `<header class="agent-card-heading"><small>От кого</small><b>${esc(item.organization||'Без названия')}</b></header><div class="agent-card-contact"><span>${esc(item.agent_name||'Имя не указано')}</span><strong>${esc(phone)}</strong></div><section class="agent-card-conditions${comment?'':' is-empty'}"><div class="agent-card-conditions-heading"><small>Условия</small>${comment?`<span class="agent-card-policy${item.comment_permanent===false?' is-manual':''}">${item.comment_permanent===false?'Вручную':'Постоянные'}</span>`:''}</div><p>${esc(comment||'Не указаны')}</p></section>`;
+}
+</script><style id="private-agent-cards-redesign">
+#privateAgentManagement:not([data-editing])>[data-agent-list]{gap:8px;align-items:stretch;padding:1px 1px 6px}
+#privateAgentManagement:not([data-editing]) article{display:flex!important;flex-direction:column;grid-row:auto!important;grid-template-rows:none!important;height:auto;max-height:none;min-width:0;gap:8px;padding:10px;border:1px solid var(--line);border-radius:13px;background:var(--panel);overflow:visible}
+#privateAgentManagement .agent-card-heading{display:grid;gap:3px;min-width:0}
+#privateAgentManagement .agent-card-heading>small{font-size:10px;line-height:1.2;color:var(--muted)}
+#privateAgentManagement .agent-card-heading>b{font-size:14px;line-height:1.25;overflow-wrap:anywhere}
+#privateAgentManagement .agent-card-contact{display:grid;gap:4px;padding-top:7px;border-top:1px solid var(--line);min-width:0}
+#privateAgentManagement .agent-card-contact>span{font-size:12px;line-height:1.25;color:var(--muted);overflow-wrap:anywhere}
+#privateAgentManagement .agent-card-contact>strong{font-size:12px;line-height:1.25;font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#privateAgentManagement .agent-card-conditions{min-width:0;background:var(--panel2);border-radius:8px;padding:7px}
+#privateAgentManagement .agent-card-conditions-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}
+#privateAgentManagement .agent-card-conditions-heading>small{font-size:10px;color:var(--muted)}
+#privateAgentManagement .agent-card-policy{padding:2px 5px;border-radius:5px;font-size:9px;line-height:1.2;color:var(--gold);background:color-mix(in srgb,var(--gold) 13%,transparent)}
+#privateAgentManagement .agent-card-policy.is-manual{color:var(--muted);background:var(--panel)}
+#privateAgentManagement .agent-card-conditions>p{margin:5px 0 0;font-size:12px;line-height:1.3;white-space:pre-wrap;overflow-wrap:anywhere}
+#privateAgentManagement .agent-card-conditions.is-empty>p{color:var(--muted)}
+#privateAgentManagement:not([data-editing]) .private-agent-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));position:static;gap:5px;margin-top:auto;padding-top:1px;flex-shrink:0}
+#privateAgentManagement:not([data-editing]) .private-agent-actions>button{width:100%;min-width:0;min-height:32px;padding:5px 3px;border-radius:8px;font-size:11px;line-height:1.2}
+#privateAgentManagement [data-agent-remove]{color:var(--red)}
+#privateAgentManagement[data-editing] .private-agent-edit-fields{gap:8px}
+#privateAgentManagement[data-editing] .private-agent-edit-fields>.agent-card-permanent{grid-column:1/-1;order:2}
+#privateAgentManagement[data-editing] .private-agent-edit-fields>label:has(>[name=comment]){grid-column:1/-1}
+#dispatchEditor .dispatch-private-agent-entry{padding:9px;border-radius:12px;gap:6px;border:1px solid var(--line)}
+</style>'''
+    return html.replace('</body>',extra+'</body>',1)
+
+INLINE_INDEX_HTML = _private_agent_cards_redesign_html(INLINE_INDEX_HTML)
