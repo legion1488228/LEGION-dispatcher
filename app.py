@@ -5225,6 +5225,71 @@ class OrderReportFraming(Base):
     original_image = Column(String, nullable=False)
 
 
+class OrderReportRotation(Base):
+    # Non-destructive correction tied to the exact photo, never its order number.
+    __tablename__ = 'order_report_rotations'
+    report_key = Column(String(180), primary_key=True)
+    stage = Column(Integer, primary_key=True)
+    fingerprint = Column(String(64), nullable=False)
+    angle_tenths = Column(Integer, nullable=False, default=0)
+    updated_by_tg_id = Column(BigInteger, nullable=False)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class OrderReportRotationInput(BaseModel):
+    fingerprint: str = Field(pattern=r'^[a-f0-9]{64}$')
+    angle_tenths: StrictInt = Field(ge=-1800, le=1800)
+
+
+@app.get('/api/owner/order-report-media/{card_id}/{stage}/rotation')
+def read_order_report_rotation(card_id: int, stage: int,
+        db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)):
+    # Refresh the correction without re-downloading a cached Telegram image.
+    if not _dispatcher_access(db, user.id) or cabinet_kind(db, user.id) not in {'owner', 'assistant'}:
+        raise HTTPException(403, 'Фото доступны владельцу и диспетчерам')
+    if stage not in (1, 2):
+        raise HTTPException(422, 'Номер фото должен быть 1 или 2')
+    card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
+        NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
+    if not card or (stage == 2 and card.source not in ('gbu', 'cmu')):
+        raise HTTPException(404, 'Фото не найдено')
+    key = f'card:{card.chat_id}:{card.message_id}'
+    media = db.get(OrderReportMedia, (key, stage))
+    if media is None:
+        raise HTTPException(404, 'Фото ещё не синхронизировано')
+    rotation = db.get(OrderReportRotation, (key, stage))
+    angle = rotation.angle_tenths if rotation and rotation.fingerprint == media.fingerprint else 0
+    return {'fingerprint': media.fingerprint, 'angle_tenths': angle}
+
+
+@app.put('/api/owner/order-report-media/{card_id}/{stage}/rotation')
+def set_order_report_rotation(card_id: int, stage: int, data: OrderReportRotationInput,
+        db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)):
+    if not _dispatcher_access(db, user.id) or cabinet_kind(db, user.id) not in {'owner', 'assistant'}:
+        raise HTTPException(403, 'Поворот фото доступен владельцу и диспетчерам')
+    if stage not in (1, 2):
+        raise HTTPException(422, 'Номер фото должен быть 1 или 2')
+    card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
+        NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
+    if not card or (stage == 2 and card.source not in ('gbu', 'cmu')):
+        raise HTTPException(404, 'Фото не найдено')
+    key = f'card:{card.chat_id}:{card.message_id}'
+    media = db.scalar(select(OrderReportMedia).where(OrderReportMedia.report_key == key,
+        OrderReportMedia.stage == stage).with_for_update())
+    if media is None:
+        raise HTTPException(404, 'Фото ещё не синхронизировано')
+    if media.fingerprint != data.fingerprint:
+        raise HTTPException(409, 'Фото заменили. Откройте его заново и повторите поворот')
+    row = db.get(OrderReportRotation, (key, stage))
+    if row is None:
+        row = OrderReportRotation(report_key=key, stage=stage)
+        db.add(row)
+    row.fingerprint, row.angle_tenths = media.fingerprint, data.angle_tenths
+    row.updated_by_tg_id, row.updated_at = user.id, datetime.utcnow()
+    db.commit()
+    return {'ok': True, 'fingerprint': row.fingerprint, 'angle_tenths': row.angle_tenths}
+
+
 class OrderReportMediaInput(BaseModel):
     report_key: str = Field(pattern=r'^card:-\d+:\d+$', max_length=180)
     tg_id: int = Field(gt=0)
@@ -5372,8 +5437,10 @@ async def read_order_report_media(card_id: int, stage: int,
             raise HTTPException(503, 'Просмотр фото временно недоступен')
         raw = await download_report_photo(row.media, token, card_id, stage, row.fingerprint)
     import base64
+    rotation = db.get(OrderReportRotation, (row.report_key, stage))
+    angle = rotation.angle_tenths if rotation and rotation.fingerprint == row.fingerprint else 0
     return JSONResponse({'image': 'data:image/jpeg;base64,' + base64.b64encode(raw).decode(),
-        'fingerprint': row.fingerprint}, headers={'Cache-Control': 'private, no-store'})
+        'fingerprint': row.fingerprint, 'angle_tenths': angle}, headers={'Cache-Control': 'private, no-store'})
 
 
 class OrderPhotoOverride(Base):
@@ -25917,3 +25984,77 @@ def _preliminary_dispatch_crew_html(html):
 </style>'''+'</body>',1)
 
 INLINE_INDEX_HTML = _preliminary_dispatch_crew_html(INLINE_INDEX_HTML)
+
+
+# Shared rotation controls for incoming and existing report photos.
+_REPORT_ROTATION_UI = '<style id="report-rotation-style">.cabinet-rotation-tools{display:flex;align-items:center;gap:8px;margin:8px 0}\n.cabinet-rotation-tools button{flex:0 0 auto;min-height:44px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);color:var(--text);font-size:14px}\n.cabinet-rotation-tools label{flex:1;min-width:0;font-size:12px;color:var(--muted)}\n.cabinet-rotation-tools output{float:right;color:var(--text);font-variant-numeric:tabular-nums}\n.cabinet-rotation-tools input{display:block;width:100%;min-width:0;padding:0;accent-color:var(--gold);min-height:28px}\n.bc-viewer-photo>button[data-photo-rotate]{position:absolute;top:7px;left:7px;right:auto;bottom:auto;transform:none;width:auto;height:auto;min-height:36px;border-radius:9px;padding:6px 10px;font-size:13px;z-index:5;background:#171717d9;color:#fff;border:1px solid #ffffff60}\n.bc-viewer-photo>button[data-photo-rotate][hidden]{display:none!important}\n.bc-photo-viewer.photo-crew-editing [data-photo-rotate]{display:none!important}\ndialog.report-rotation-editor{box-sizing:border-box;position:fixed;inset:10px 0;margin:auto;padding:14px;width:min(96vw,540px);max-width:96vw;height:min(760px,calc(100dvh - 20px));max-height:calc(100dvh - 20px);border:1px solid var(--gold2);border-radius:20px;background:var(--panel);color:var(--text);overflow:hidden}\ndialog.report-rotation-editor[open]{display:flex;flex-direction:column;gap:10px}\n.report-rotation-editor::backdrop{background:#000b}\n.report-rotation-editor header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-shrink:0}\n.report-rotation-editor h3{margin:0;font-size:20px}\n.report-rotation-editor button{min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);color:var(--text);font-size:15px;line-height:1.2}\n.report-rotation-editor header button{min-width:44px;font-size:24px;padding:4px}\n.report-rotation-preview{position:relative;display:flex;align-items:center;justify-content:center;flex:1;min-height:70px;overflow:hidden;border-radius:12px;background:#171717}\n.report-rotation-preview canvas{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;min-width:0;min-height:0}\n.report-rotation-preview>span{position:absolute;inset:0;pointer-events:none;background:linear-gradient(to right,transparent 33.2%,#fff5 33.2%,#fff5 33.5%,transparent 33.5%,transparent 66.5%,#fff5 66.5%,#fff5 66.8%,transparent 66.8%),linear-gradient(to bottom,transparent 33.2%,#fff5 33.2%,#fff5 33.5%,transparent 33.5%,transparent 66.5%,#fff5 66.5%,#fff5 66.8%,transparent 66.8%)}\n.report-rotation-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0}\n.report-rotation-tools output{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums}\n.report-rotation-angle{display:grid;gap:4px;font-size:13px;flex-shrink:0}\n.report-rotation-angle input{width:100%;box-sizing:border-box;padding:0;min-height:32px;accent-color:var(--gold)}\n.report-rotation-editor footer{display:flex;gap:6px;flex-shrink:0;padding-bottom:env(safe-area-inset-bottom,0px)}\n.report-rotation-editor footer button{flex:1;min-width:0;padding:8px 5px;font-size:14px}\n.report-rotation-editor [data-rotation-save]{background:var(--gold2);font-weight:700;color:#382d18}\n.report-rotation-editor .report-rotation-error{margin:0;font-size:13px;line-height:1.3;color:var(--muted)}\n.report-rotation-error:empty{display:none}\n.report-rotation-editor button:disabled{opacity:.5}\n</style><script>function reportRotationAngle(value){\n const n=Number(value);return Number.isFinite(n)?((Math.round(n)+1800)%3600+3600)%3600-1800:0;\n}\nfunction reportRotationParts(value){\n const angle=reportRotationAngle(value),quarter=Math.round(angle/900)*900;\n return {quarter,fine:angle-quarter};\n}\nfunction reportRotationCanvas(image,angleTenths,maxSide=2048){\n const iw=image.naturalWidth||image.width,ih=image.naturalHeight||image.height;\n if(!iw||!ih)throw new Error(\'Не удалось прочитать размеры фото\');\n const radians=reportRotationAngle(angleTenths)*Math.PI/1800;\n const c=Math.abs(Math.cos(radians)),s=Math.abs(Math.sin(radians));\n // Keep all four corners: straightening never silently trims people or feet.\n const bw=iw*c+ih*s,bh=iw*s+ih*c,k=Math.min(1,maxSide/Math.max(bw,bh));\n const out=document.createElement(\'canvas\');out.width=Math.max(1,Math.ceil(bw*k-1e-8));out.height=Math.max(1,Math.ceil(bh*k-1e-8));\n const ctx=out.getContext(\'2d\');if(!ctx)throw new Error(\'Не удалось открыть редактор фото\');\n ctx.fillStyle=\'#171717\';ctx.fillRect(0,0,out.width,out.height);ctx.translate(out.width/2,out.height/2);ctx.rotate(radians);ctx.scale(k,k);ctx.drawImage(image,-iw/2,-ih/2,iw,ih);\n // The existing framing editor accepts both Image and this canvas.\n out.naturalWidth=out.width;out.naturalHeight=out.height;return out;\n}\nasync function openReportRotationEditor(src,initialAngle,persist){\n const image=new Image();image.src=src;await image.decode();\n const parts=reportRotationParts(initialAngle);let quarter=parts.quarter,fine=parts.fine,busy=false;\n const dialog=document.createElement(\'dialog\');dialog.className=\'report-rotation-editor\';dialog.setAttribute(\'aria-label\',\'Поворот фото\');\n dialog.innerHTML=`<header><h3>Поворот фото</h3><button type="button" data-rotation-close aria-label="Закрыть без сохранения">×</button></header><div class="report-rotation-preview"><canvas aria-label="Фото с выбранным поворотом"></canvas><span aria-hidden="true"></span></div><div class="report-rotation-tools"><button type="button" data-rotation-left aria-label="Повернуть влево на 90 градусов">↶ 90°</button><output aria-live="polite"></output><button type="button" data-rotation-right aria-label="Повернуть вправо на 90 градусов">90° ↷</button></div><label class="report-rotation-angle">Выравнивание наклона<input type="range" min="-150" max="150" step="1" data-rotation-angle aria-label="Наклон фото от минус 15 до 15 градусов"></label><p class="report-rotation-error" role="status"></p><footer><button type="button" data-rotation-reset>Сбросить</button><button type="button" data-rotation-cancel>Отмена</button><button type="button" data-rotation-save>Сохранить</button></footer>`;\n const preview=dialog.querySelector(\'canvas\'),range=dialog.querySelector(\'input\'),output=dialog.querySelector(\'output\'),status=dialog.querySelector(\'[role=status]\');\n const angle=()=>reportRotationAngle(quarter+fine);\n const draw=()=>{const rotated=reportRotationCanvas(image,angle(),1200);preview.width=rotated.width;preview.height=rotated.height;preview.getContext(\'2d\').drawImage(rotated,0,0);range.value=String(fine);output.textContent=(angle()/10).toLocaleString(\'ru-RU\',{maximumFractionDigits:1})+\'°\'};\n range.oninput=()=>{fine=Number(range.value);draw()};\n dialog.querySelector(\'[data-rotation-left]\').onclick=()=>{quarter-=900;draw()};\n dialog.querySelector(\'[data-rotation-right]\').onclick=()=>{quarter+=900;draw()};\n dialog.querySelector(\'[data-rotation-reset]\').onclick=()=>{quarter=0;fine=0;draw()};\n return new Promise(resolve=>{\n  let result=null;\n  const cancel=()=>{if(!busy)dialog.close()};\n  dialog.querySelector(\'[data-rotation-close]\').onclick=cancel;dialog.querySelector(\'[data-rotation-cancel]\').onclick=cancel;\n  dialog.addEventListener(\'cancel\',event=>{event.preventDefault();cancel()});\n  dialog.addEventListener(\'click\',event=>{if(event.target!==dialog)return;const r=dialog.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)cancel()});\n  dialog.addEventListener(\'close\',()=>{dialog.remove();resolve(result)},{once:true});\n  dialog.querySelector(\'[data-rotation-save]\').onclick=async()=>{\n   if(busy)return;busy=true;status.textContent=\'Сохранение…\';dialog.querySelectorAll(\'button,input\').forEach(el=>el.disabled=true);\n   try{const value=angle(),rendered=value?reportRotationCanvas(image,value).toDataURL(\'image/jpeg\',.94):src;await persist(value);result={angle_tenths:value,image:rendered};dialog.close()}\n   catch(error){status.textContent=error.message||\'Не удалось сохранить поворот\';busy=false;dialog.querySelectorAll(\'button,input\').forEach(el=>el.disabled=false)}\n  };\n  document.body.append(dialog);draw();dialog.showModal();dialog.querySelector(\'[data-rotation-close]\').focus();\n });\n}\nconst controlReportRotationMeta=new Map();\n</script>'
+
+def _report_rotation_editor_html(html):
+    def replace_in_function(name, end_anchor, replacements):
+        nonlocal html
+        start=html.index(name);end=html.index(end_anchor,start)
+        part=html[start:end]
+        for old,new in replacements:
+            if part.count(old)!=1:
+                raise RuntimeError('Photo rotation anchor missing: '+old[:100])
+            part=part.replace(old,new,1)
+        html=html[:start]+part+html[end:]
+
+    tools=r'''<div class="cabinet-rotation-tools"><button type="button" data-frame-rotate-left aria-label="Повернуть влево на 90 градусов">↶ 90°</button><label>Наклон <output data-frame-angle-value>0°</output><input type="range" data-frame-angle min="-150" max="150" step="1" value="0" aria-label="Наклон фото от минус 15 до 15 градусов"></label><button type="button" data-frame-rotate-right aria-label="Повернуть вправо на 90 градусов">90° ↷</button></div>'''
+    replace_in_function('function cabinetPhotoFrameFields(', '\nfunction cabinetFramePlacement(', [
+        ('<div class="cabinet-frame-tools">',tools+'<div class="cabinet-frame-tools">'),
+    ])
+    replace_in_function('function setupCabinetPhotoFrame(', '\nfunction ', [
+        ("let image=null,source=''", "let baseImage=null,quarter=0,fine=0,image=null,source=''"),
+        ('[data-frame-edit],[data-frame-zoom]', '[data-frame-edit],[data-frame-zoom],[data-frame-rotate-left],[data-frame-rotate-right],[data-frame-angle]'),
+        (" const zoomAt=",r''' const angleSlider=form.querySelector('[data-frame-angle]'),angleValue=form.querySelector('[data-frame-angle-value]');
+ const updateRotation=()=>{
+  if(locked||!baseImage)return;
+  const angle=reportRotationAngle(quarter+fine);image=angle?reportRotationCanvas(baseImage,angle):baseImage;
+  angleSlider.value=String(fine);angleValue.textContent=(angle/10).toLocaleString('ru-RU',{maximumFractionDigits:1})+'°';
+  zoom=1;cx=500;cy=cropBox().y+cropBox().h/2;change();
+ };
+ angleSlider.oninput=()=>{fine=Number(angleSlider.value);updateRotation()};
+ form.querySelector('[data-frame-rotate-left]').onclick=()=>{if(locked||!baseImage)return;quarter-=900;updateRotation()};
+ form.querySelector('[data-frame-rotate-right]').onclick=()=>{if(locked||!baseImage)return;quarter+=900;updateRotation()};
+ const zoomAt='''),
+        ("form.querySelector('[data-frame-reset]').onclick=()=>{if(locked)return;zoom=1;cx=500;cy=cropBox().y+cropBox().h/2;change()};", "form.querySelector('[data-frame-reset]').onclick=()=>{if(locked||!baseImage)return;quarter=0;fine=0;updateRotation()};"),
+        ("source='';jpeg='';image=null;pointers.clear()", "source='';jpeg='';image=null;baseImage=null;quarter=0;fine=0;angleSlider.value='0';angleValue.textContent='0°';pointers.clear()"),
+        ('image=loaded;source=encoded;', 'image=loaded;baseImage=loaded;source=encoded;'),
+    ])
+    replace_in_function('async function controlReportImage(', '\n// Conservative', [
+        (' if(controlReportPhotoCache.has(key))return controlReportPhotoCache.get(key);',r''' const cached=controlReportPhotoCache.get(key);
+ if(cached){
+  const meta=await api(`/api/owner/order-report-media/${card.id}/${ref.stage}/rotation`,{cache:'no-store'});
+  if(meta.fingerprint===cached.fingerprint){controlReportRotationMeta.set(card.id+':'+ref.stage,meta);return cached.image}
+  controlReportPhotoCache.delete(key);
+ }'''),
+        ('   controlReportPhotoCache.set(key,result.image);', '   controlReportRotationMeta.set(card.id+\':\'+ref.stage,{fingerprint:result.fingerprint,angle_tenths:Number(result.angle_tenths)||0});\n   controlReportPhotoCache.set(key,result.image);'),
+    ])
+    # Keep the fingerprint beside cached pixels so a replaced photo is reloaded.
+    html=html.replace('controlReportPhotoCache.set(key,result.image);','controlReportPhotoCache.set(key,{image:result.image,fingerprint:result.fingerprint});',1)
+    replace_in_function('function openControlReportViewer(', '\n}', [
+        ('data-photo-original hidden', 'data-photo-original hidden'),
+        ('<span role="status" class="bc-viewer-status">', '<button type="button" data-photo-rotate hidden>↻ Повернуть</button><span role="status" class="bc-viewer-status">'),
+        (" const original=dialog.querySelector('[data-photo-original]');",r''' const original=dialog.querySelector('[data-photo-original]'),rotate=dialog.querySelector('[data-photo-rotate]');
+ const rawPhotos=new Map();
+ rotate.onclick=async()=>{
+  const ref=refs[index],ticket=request,meta=controlReportRotationMeta.get(card.id+':'+ref.stage),source=rawPhotos.get(ref.stage);
+  if(!source||!meta?.fingerprint)return;
+  rotate.disabled=true;
+  try{
+   const corrected=await openReportRotationEditor(source,meta.angle_tenths,async angle=>{
+    const saved=await api(`/api/owner/order-report-media/${card.id}/${ref.stage}/rotation`,{method:'PUT',body:JSON.stringify({fingerprint:meta.fingerprint,angle_tenths:angle})});
+    controlReportRotationMeta.set(card.id+':'+ref.stage,{fingerprint:saved.fingerprint,angle_tenths:saved.angle_tenths});
+   });
+   if(corrected&&dialog.open&&ticket===request){rawSrc=corrected.image;croppedSrc=null;useOriginal=false;updateOriginal();status.textContent=(index+1)+' / '+refs.length+' · Поворот сохранён'}
+  }catch(error){if(dialog.open)status.textContent=error.message}
+  finally{rotate.disabled=false}
+ };'''),
+        ("const ref=refs[index],ticket=++request;croppedSrc=null;rawSrc=null;displayedImage=null;if(original)original.hidden=true;", "const ref=refs[index],ticket=++request;croppedSrc=null;rawSrc=null;displayedImage=null;if(original)original.hidden=true;rotate.hidden=true;"),
+        ("const img=new Image();img.alt=", "rawPhotos.set(ref.stage,src);const meta=controlReportRotationMeta.get(card.id+':'+ref.stage),angle=meta?.angle_tenths||0;\n   const img=new Image();img.alt="),
+        ("img.onload=()=>{img.onload=null;if(!dialog.open||ticket!==request||closing)return;controlAutoCropImage", "img.onload=()=>{img.onload=null;if(!dialog.open||ticket!==request||closing)return;rotate.hidden=false;if(angle){rawSrc=reportRotationCanvas(img,angle).toDataURL('image/jpeg',.94);img.src=rawSrc;return}controlAutoCropImage"),
+    ])
+    return html.replace('</body>', _REPORT_ROTATION_UI+'</body>',1)
+
+INLINE_INDEX_HTML = _report_rotation_editor_html(INLINE_INDEX_HTML)
