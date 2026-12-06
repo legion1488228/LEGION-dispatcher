@@ -4904,15 +4904,29 @@ def _category_counts(db, work_date, source):
     return {'counts':counts,'unallocated':unallocated,'total':sum(counts.values())+unallocated,'version':0}
 
 
-def _requested_staff_by_source(db, work_date, *, include_carryouts=True):
-    return {source: sum(int(key.rsplit(":", 1)[1]) * count
+def _requested_staff_by_source(db, work_date, *, include_carryouts=True, include_reservations=True):
+    requested = {source: sum(int(key.rsplit(":", 1)[1]) * count
                         for key, count in _category_counts(db, work_date, source)["counts"].items()
                         if include_carryouts or not key.startswith("carryout:"))
             for source in ORDER_COUNT_TYPES}
+    if include_reservations:
+        # A booking can already reserve people before its category, surname or
+        # issue time is known. Categorized drafts are in the totals above;
+        # add only the drafts whose size is otherwise lost in "unallocated".
+        for order in db.scalars(select(Order).where(
+                Order.work_date == work_date, Order.status == 'draft', Order.team_size > 0)):
+            if order.source not in requested:
+                continue
+            if not include_carryouts and order.category == 'carryout':
+                continue
+            if not valid_order_count_key(order.source, f'{order.category}:{order.team_size}'):
+                requested[order.source] += order.team_size
+    return requested
 
 
-def _requested_staff_from_orders(db, work_date, *, include_carryouts=True):
-    return sum(_requested_staff_by_source(db, work_date, include_carryouts=include_carryouts).values())
+def _requested_staff_from_orders(db, work_date, *, include_carryouts=True, include_reservations=True):
+    return sum(_requested_staff_by_source(db, work_date, include_carryouts=include_carryouts,
+                                         include_reservations=include_reservations).values())
 
 
 VLAD_ALLOWANCE_RATE_CENTS = 10000  # 100 ₽ per requested staff place, excluding carryouts.
@@ -4921,7 +4935,7 @@ VLAD_ALLOWANCE_RATE_CENTS = 10000  # 100 ₽ per requested staff place, excludin
 def _vlad_allowance_breakdown(db, work_date):
     # Count staff places per order, exactly as in the earnings deduction.
     # Carryouts do not earn this allowance, including paired carryouts.
-    counts = _requested_staff_by_source(db, work_date, include_carryouts=False)
+    counts = _requested_staff_by_source(db, work_date, include_carryouts=False, include_reservations=False)
     by_source=[{'source':source,'label':SOURCE_LABELS[source],
         'staff_count':counts.get(source,0),'rate':5000 if source=='cmu' else 10000,
         'amount':counts.get(source,0)*(5000 if source=='cmu' else 10000)}
@@ -4945,7 +4959,7 @@ def _vlad_allowance_month(db, month):
         work_date = first.replace(day=day)
         amount = _vlad_allowance_cents(db, work_date)
         daily.append({"work_date": work_date.isoformat(), "day": day,
-                      "staff_count": _requested_staff_from_orders(db, work_date, include_carryouts=False), "amount": amount})
+                      "staff_count": _requested_staff_from_orders(db, work_date, include_carryouts=False, include_reservations=False), "amount": amount})
     return {"month": month, "days": days, "rate": VLAD_ALLOWANCE_RATE_CENTS, "rates_by_source": {"private":10000,"gbu":10000,"cmu":5000}, "daily": daily,
             "first": sum(x["amount"] for x in daily if x["day"] <= 15),
             "second": sum(x["amount"] for x in daily if x["day"] >= 16),
