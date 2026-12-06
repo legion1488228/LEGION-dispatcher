@@ -15486,7 +15486,8 @@ def dispatch_activate(data: DispatchActivationInput, db: Session = Depends(get_d
             or (item['revision']!=activation['revision'] and not crew_only_change)):
         raise HTTPException(409,'Заказ изменён. Требуется новое сообщение от диспетчера')
     values=intent['values']
-    if data.card is None:return {'ok':True,'values':values,'photo_slot_requested':bool(plan_meta.get('photo_slot_requested')),
+    if data.card is None:return {'ok':True,'values':values,'number_header':dispatch_photo_number_header(db,order),
+        'photo_slot_requested':bool(plan_meta.get('photo_slot_requested')),
         'manual_number_phone':intent.get('manual_number_phone','')}
     card=data.card
     if (card.tg_id!=data.tg_id or card.work_date!=order.work_date or card.source!=order.source
@@ -23282,6 +23283,13 @@ freeCounterObserver.observe(document.body,{childList:true,subtree:true});
 INLINE_INDEX_HTML = _dispatch_expand_all_free_html(INLINE_INDEX_HTML)
 
 
+def dispatch_photo_number_header(db, order, mapping=None):
+    if mapping is None:
+        mapping, _ = dispatch_slot_layout(db, order.work_date, dispatch_rows(db, order.work_date))
+    return {'number': mapping.get(order.id),
+            'organization': str(order.organization or '').strip() or SOURCE_LABELS.get(order.source, 'Заказ')}
+
+
 @app.get('/api/bot/dispatch-board/photo-slots', dependencies=[Depends(_bot_key)])
 def dispatch_photo_slots(db: Session = Depends(get_db)):
     """Return the complete current window, including cancellations for cleanup."""
@@ -23290,11 +23298,9 @@ def dispatch_photo_slots(db: Session = Depends(get_db)):
         DispatchPlan, DispatchPlan.order_id == Order.id).where(
         Order.work_date >= today, Order.work_date <= today + timedelta(days=7)
     ).order_by(Order.work_date, Order.source, Order.id)).all()
-    items = []
+    items, layouts = [], {}
     for order, plan in rows:
         meta = json.loads(plan.payload or '{}')
-        if not meta.get('photo_slot_requested'):
-            continue
         cancelled = order.status in {'cancelled', 'draft'}
         card = None
         linked_id = meta.get('number_card_id')
@@ -23305,12 +23311,20 @@ def dispatch_photo_slots(db: Session = Depends(get_db)):
             if card and (card.work_date != order.work_date or card.source != order.source
                          or db.get(NumberCardDeletion, card.id)):
                 card = None
+        # Existing contact cards also need the heading, even when they were
+        # posted manually before the dispatcher requested photo placeholders.
+        if not meta.get('photo_slot_requested') and (cancelled or not card):
+            continue
+        if order.work_date not in layouts:
+            layouts[order.work_date], _ = dispatch_slot_layout(db, order.work_date, dispatch_rows(db, order.work_date))
         items.append({
             'order_id': order.id, 'work_date': order.work_date.isoformat(),
             'source': order.source, 'cancelled': cancelled,
             'surname': str(order.deceased_name or '').strip().split(' ')[0].upper(),
+            'number_header': dispatch_photo_number_header(db, order, layouts[order.work_date]),
             'card': ({'chat_id': card.chat_id, 'message_id': card.message_id,
                       'surname': card.surname, 'sent_at': card.sent_at.isoformat(),
+                      'full_name': card.full_name, 'phone': card.phone, 'tg_id': card.tg_id,
                       'work_date': card.work_date.isoformat()} if card else None),
         })
     return {'items': items}
@@ -26012,13 +26026,13 @@ def _report_rotation_editor_html(html):
   if(locked||!baseImage)return;
   const angle=reportRotationAngle(quarter+fine);image=angle?reportRotationCanvas(baseImage,angle):baseImage;
   angleSlider.value=String(fine);angleValue.textContent=(angle/10).toLocaleString('ru-RU',{maximumFractionDigits:1})+'°';
-  zoom=1;cx=500;cy=cropBox().y+cropBox().h/2;change();
+  change();
  };
  angleSlider.oninput=()=>{fine=Number(angleSlider.value);updateRotation()};
  form.querySelector('[data-frame-rotate-left]').onclick=()=>{if(locked||!baseImage)return;quarter-=900;updateRotation()};
  form.querySelector('[data-frame-rotate-right]').onclick=()=>{if(locked||!baseImage)return;quarter+=900;updateRotation()};
  const zoomAt='''),
-        ("form.querySelector('[data-frame-reset]').onclick=()=>{if(locked)return;zoom=1;cx=500;cy=cropBox().y+cropBox().h/2;change()};", "form.querySelector('[data-frame-reset]').onclick=()=>{if(locked||!baseImage)return;quarter=0;fine=0;updateRotation()};"),
+        ("form.querySelector('[data-frame-reset]').onclick=()=>{if(locked)return;zoom=1;cx=500;cy=cropBox().y+cropBox().h/2;change()};", "form.querySelector('[data-frame-reset]').onclick=()=>{if(locked||!baseImage)return;quarter=0;fine=0;zoom=1;cx=500;cy=cropBox().y+cropBox().h/2;updateRotation()};"),
         ("source='';jpeg='';image=null;pointers.clear()", "source='';jpeg='';image=null;baseImage=null;quarter=0;fine=0;angleSlider.value='0';angleValue.textContent='0°';pointers.clear()"),
         ('image=loaded;source=encoded;', 'image=loaded;baseImage=loaded;source=encoded;'),
     ])
@@ -26058,3 +26072,30 @@ def _report_rotation_editor_html(html):
     return html.replace('</body>', _REPORT_ROTATION_UI+'</body>',1)
 
 INLINE_INDEX_HTML = _report_rotation_editor_html(INLINE_INDEX_HTML)
+
+
+def _preserve_report_rotation_zoom_html(html):
+    start=html.index('function setupCabinetPhotoFrame(');end=html.index('\nfunction ',start)
+    part=html[start:end]
+    anchor=' const draw=()=>{'
+    placement=r''' const photoPlacement=()=>{
+  const box=cropBox();
+  // Zoom is measured against the original photo, not its rotated bounding box.
+  // A wider bounding box must not make an already enlarged brigade smaller.
+  const baseFit=Math.min(box.w/baseImage.naturalWidth,box.h/baseImage.naturalHeight);
+  const fit=Math.min(box.w/image.naturalWidth,box.h/image.naturalHeight);
+  const radians=reportRotationAngle(quarter+fine)*Math.PI/1800;
+  const bw=baseImage.naturalWidth*Math.abs(Math.cos(radians))+baseImage.naturalHeight*Math.abs(Math.sin(radians));
+  const bh=baseImage.naturalWidth*Math.abs(Math.sin(radians))+baseImage.naturalHeight*Math.abs(Math.cos(radians));
+  const pixelScale=image===baseImage?1:Math.min(1,2048/Math.max(bw,bh));
+  return cabinetFramePlacement(image.naturalWidth,image.naturalHeight,zoom*baseFit/(fit*pixelScale),cx,cy,box);
+ };
+'''
+    if part.count(anchor)!=1:raise RuntimeError('Photo placement anchor missing')
+    part=part.replace(anchor,placement+anchor,1)
+    old='cabinetFramePlacement(image.naturalWidth,image.naturalHeight,zoom,cx,cy,cropBox())'
+    if part.count(old)!=2:raise RuntimeError('Photo preview/export placement anchors missing')
+    part=part.replace(old,'photoPlacement()')
+    return html[:start]+part+html[end:]
+
+INLINE_INDEX_HTML = _preserve_report_rotation_zoom_html(INLINE_INDEX_HTML)
