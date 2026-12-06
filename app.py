@@ -14259,6 +14259,8 @@ def dispatch_pair_demand(db, rows, requested):
 
 
 def dispatch_match_card(db, order, crew=None):
+    if order.status == 'draft':
+        return None
     crew = crew if crew is not None else dispatch_assignments(db, order)
     leader = next((a.employee for a in crew if a.role == 'brigadier'), None)
     if not leader or not leader.tg_id:
@@ -14773,8 +14775,8 @@ def dispatch_validate_plan(data):
         raise HTTPException(422, 'В ГБУ только Стандарт и Элит')
     if data.team_size is not None and (data.category or data.source == 'gbu'):
         dispatch_validate_category(data.source, data.category or 'standard', data.team_size)
-    if missing and not data.organization.strip():
-        raise HTTPException(422, 'Для черновика укажите, от кого заказ')
+    if missing and not data.organization.strip() and not data.team_size:
+        raise HTTPException(422, 'Для брони укажите, от кого заказ, или количество людей')
     return missing
 
 
@@ -14968,7 +14970,7 @@ def dispatch_update(order_id: int, data: DispatchPlanInput, db: Session = Depend
     missing = dispatch_validate_plan(data)
     if dispatch_pair_partner(db, order) and (missing or data.team_size != order.team_size ):
         raise HTTPException(409, 'Сначала разъедините заказы перед изменением количества или сохранением черновика')
-    if missing and (dispatch_assignments(db, order) or _order_external_member_count(order, db)):
+    if missing and order.status != 'draft' and (dispatch_assignments(db, order) or _order_external_member_count(order, db)):
         raise HTTPException(409, 'Сначала снимите состав перед сохранением неполного заказа')
     if data.team_size != order.team_size and (dispatch_assignments(db, order) or _order_external_member_count(order, db)):
         raise HTTPException(409, 'Сначала снимите назначенный состав перед изменением количества')
@@ -14984,7 +14986,7 @@ def dispatch_update(order_id: int, data: DispatchPlanInput, db: Session = Depend
     if data.notes is not None: order.notes=data.notes.strip()
     order.arrival_time=(datetime.combine(data.work_date,data.issue_time)-timedelta(minutes=30)).time() if data.issue_time else None
     if missing: order.status='draft'
-    elif order.status=='draft': order.status='new'
+    elif order.status=='draft': order.status='assigning' if dispatch_assignments(db, order) else 'new'
     route_fields=dispatch_plan_route_fields(data)
     order.route='\n'.join(route_fields.values())
     if not plan:
@@ -15141,8 +15143,11 @@ async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session
     if not order: raise HTTPException(404,'Заказ не найден')
     dispatch_day_lock(db,order.work_date)
     plan=dispatch_editable(db,order,data.revision)
-    if order.status=='draft':
-        raise HTTPException(409,'Сначала дополните заказ: категорию, количество, фамилию и время')
+    preliminary = order.status == 'draft'
+    if preliminary:
+        if not order.team_size:
+            raise HTTPException(422,'Укажите количество людей для предварительного состава')
+        dispatch_validate_category(order.source, order.category or 'standard', order.team_size)
     ids=[data.brigadier_id]+data.member_ids
     total_size=len(ids)+data.external_member_count
     if (not 1<=total_size<=order.team_size or len(set(ids))!=len(ids)
@@ -15168,7 +15173,7 @@ async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session
     partner = dispatch_pair_partner(db, order)
     for other in dispatch_rows(db,order.work_date):
         if other.id==order.id or other.source!=order.source: continue
-        if other.deceased_name.strip().casefold()==order.deceased_name.strip().casefold() and any(
+        if order.deceased_name.strip() and other.deceased_name.strip().casefold()==order.deceased_name.strip().casefold() and any(
             a.role=='brigadier' and a.employee_id==data.brigadier_id for a in dispatch_assignments(db,other)):
             raise HTTPException(409,'Два одинаковых заказа бригадира нельзя однозначно связать с номером в группе')
     if not (set(ids)-previous) <= dispatch_ready_ids(db,order.work_date):
@@ -15194,7 +15199,7 @@ async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session
     meta=json.loads(plan.payload)
     meta['external_member_count']=data.external_member_count
     plan.payload=json.dumps(meta,ensure_ascii=False)
-    order.status='assigning'
+    order.status='draft' if preliminary else 'assigning'
     db.flush()
     # Reload relationships after changing assignments so the revision includes the new crew.
     db.expire_all()
@@ -15210,7 +15215,7 @@ async def _dispatch_set_crew(order_id: int, data: DispatchCrewInput, db: Session
         meta['number_card_id']=current_card.id
         reassignment_token=queue_number_reassignment(
             db,[current_card],old_tg_id,new_tg_id,False,user.id)
-    notice=dispatch_queue_crew_change(db,before,after) if previous else None
+    notice=dispatch_queue_crew_change(db,before,after) if previous and not preliminary else None
     if notice:
         # A new replacement always requires its own acknowledgement, even A→B→A.
         prior=meta.get('crew_receipt',{})
@@ -15242,7 +15247,8 @@ def dispatch_clear_crew(order_id: int, data: DispatchRevision, db: Session = Dep
     plan=db.get(DispatchPlan,order.id)
     if plan:
         meta=json.loads(plan.payload);meta.pop('external_member_count',None);plan.payload=json.dumps(meta,ensure_ascii=False)
-    order.status='new';db.commit();return {'ok':True}
+    if order.status != 'draft': order.status='new'
+    db.commit();return {'ok':True}
 
 
 def dispatch_order_for_card(db, card):
@@ -23179,8 +23185,14 @@ function dispatchShowAllFree(trigger){
  const root=trigger.closest('#dispatchActionsView')||document;
  const free=root.querySelector('.dispatch-free');
  if(!free)return;
- free.querySelectorAll('details').forEach(group=>{group.open=true});
- if(!trigger.closest('.dispatch-free'))free.scrollIntoView({block:'end',behavior:'auto'});
+ const groups=Array.from(free.querySelectorAll('details'));
+ const expand=!groups.some(group=>group.open);
+ groups.forEach(group=>{group.open=expand});
+ root.querySelectorAll('[data-free-show-all],.dispatch-summary-free').forEach(button=>{
+  button.setAttribute('aria-expanded',String(expand));
+  button.setAttribute('aria-label',expand?'Свернуть всех свободных сотрудников':'Показать всех свободных сотрудников');
+ });
+ if(expand&&!trigger.closest('.dispatch-free'))free.scrollIntoView({block:'end',behavior:'auto'});
 }
 document.addEventListener('click',event=>{
  const trigger=event.target.closest('[data-free-show-all],.dispatch-summary-free');
@@ -25871,3 +25883,37 @@ function confirmPrivateAgentRemoval(item){
     return html.replace('</body>',extra+'</body>',1)
 
 INLINE_INDEX_HTML = _agent_cards_click_and_remove_html(INLINE_INDEX_HTML)
+
+def _preliminary_dispatch_crew_html(html):
+    start=html.index('async function openDispatchCrew(');end=html.index('\nconst dispatchOriginalNumbers=',start)
+    part=html[start:end]
+    old=" if(order.is_draft){await openDispatchEditor(order);toast('Сначала дополните заказ: категорию, количество, фамилию и время');return}"
+    new=" if(!Number.isInteger(order.team_size)||order.team_size<2){await openDispatchEditor(order);toast('Укажите количество людей для предварительного состава');return}"
+    if part.count(old)!=1:raise RuntimeError('Draft crew client guard missing')
+    part=part.replace(old,new,1)
+    html=html[:start]+part+html[end:]
+    start=html.index('async function openDispatchEditor(');end=html.index('\nasync function openDispatchCrew(',start)
+    part=html[start:end]
+    old='<small class="dispatch-crew-hint">Можно сохранить только «От кого заказ» и дополнить позже.</small>'
+    new=old+'<button type="button" data-plan-crew>Выбрать предварительный состав ›</button>'
+    if part.count(old)!=1:raise RuntimeError('New reservation crew button anchor missing')
+    part=part.replace(old,new,1)
+    anchor=" const crew=qs('[data-plan-crew]',form);if(crew)crew.onclick="
+    replacement=" const crew=qs('[data-plan-crew]',form);if(crew&&order?.is_draft)crew.textContent='Выбрать предварительный состав ›';if(crew)crew.onclick="
+    if part.count(anchor)!=1:raise RuntimeError('Editor crew handler anchor missing')
+    part=part.replace(anchor,replacement,1)
+    html=html[:start]+part+html[end:]
+    # Show the saved provisional crew inside the existing booking card.
+    start=html.index('if(o.is_draft)return');end=html.index('\n const surname=',start)
+    part=html[start:end]
+    anchor='</p></button><footer>'
+    crew=r'''</p></button><div class="dispatch-preliminary-crew"><b>Предварительный состав ${Number(o.assigned_count||0)}/${Number(o.team_size||0)}</b>${[o.brigadier,...(o.members||[])].filter(Boolean).map((person,index)=>`<span>${index+1}. ${esc(dispatchPerson(person))}${index===0?' · бригадир':''}</span>`).join('')}${o.external_member_count?`<span>Сторонние сотрудники: ${Number(o.external_member_count)}</span>`:''}</div><footer>'''
+    if part.count(anchor)!=1:raise RuntimeError('Draft card preliminary crew anchor missing')
+    part=part.replace(anchor,crew,1)
+    html=html[:start]+part+html[end:]
+    return html.replace('</body>',r'''<style id="preliminary-crew-style">
+#dispatchActionsView .dispatch-preliminary-crew{display:grid;gap:4px;padding:7px 0;margin-top:3px;border-top:1px solid var(--line);font-size:11px;line-height:1.25;overflow-wrap:anywhere}
+#dispatchActionsView .dispatch-preliminary-crew>b{color:var(--gold);font-size:12px}
+</style>'''+'</body>',1)
+
+INLINE_INDEX_HTML = _preliminary_dispatch_crew_html(INLINE_INDEX_HTML)
