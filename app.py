@@ -4079,6 +4079,21 @@ class FreeStaffGroupList(Base):
     payload = Column(String, nullable=False, default='[]')
 
 
+class TelegramDeliveryThrottled(Exception):
+    """Telegram explicitly rejected the request, so repeating it is safe."""
+    def __init__(self, seconds):
+        self.seconds = max(1, seconds)
+        super().__init__('Telegram временно ограничил отправку')
+
+
+def telegram_retry_after(data, status):
+    if status != 429 and (not isinstance(data, dict) or data.get('error_code') != 429):
+        return None
+    parameters = data.get('parameters') if isinstance(data, dict) else None
+    seconds = parameters.get('retry_after') if isinstance(parameters, dict) else None
+    return seconds if type(seconds) is int and seconds > 0 else 15
+
+
 async def free_staff_telegram_call(method, payload):
     import httpx
     token = os.getenv('BOT_TOKEN', '').strip()
@@ -4086,7 +4101,15 @@ async def free_staff_telegram_call(method, payload):
         raise ValueError('Бот не настроен')
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.post(f'https://api.telegram.org/bot{token}/{method}', json=payload)
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            if response.status_code != 429:
+                raise
+            data = {}
+    cooldown = telegram_retry_after(data, response.status_code)
+    if cooldown is not None:
+        raise TelegramDeliveryThrottled(cooldown)
     if not data.get('ok'):
         if method == 'deleteMessage' and 'message to delete not found' in str(data.get('description', '')).lower():
             return True
@@ -5342,6 +5365,42 @@ def report_photo_diagnostic(card_id, stage, fingerprint, phase, reason, **fields
     return event_id
 
 
+_REPORT_PHOTO_THROTTLE = {}
+_REPORT_PHOTO_MAX_SERVER_WAIT = 3
+
+
+async def report_photo_telegram_response(request, client, token):
+    import asyncio
+    import time
+    bucket = hashlib.sha256(token.encode()).digest()
+    for attempt in range(2):
+        remaining = _REPORT_PHOTO_THROTTLE.get(bucket, 0) - time.monotonic()
+        if remaining > _REPORT_PHOTO_MAX_SERVER_WAIT:
+            raise TelegramDeliveryThrottled(int(remaining)+1)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        # Request factory keeps getFile and file download independent, and lets
+        # us close rejected streaming responses before waiting.
+        response = await client.send(request(), stream=True)
+        if response.status_code != 429:
+            if _REPORT_PHOTO_THROTTLE.get(bucket, 0) <= time.monotonic():
+                _REPORT_PHOTO_THROTTLE.pop(bucket, None)
+            return response
+        try:
+            await response.aread()
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+            retry_after = telegram_retry_after(payload, response.status_code)
+        finally:
+            await response.aclose()
+        _REPORT_PHOTO_THROTTLE[bucket] = max(_REPORT_PHOTO_THROTTLE.get(bucket, 0), time.monotonic()+retry_after)
+        if attempt or retry_after > _REPORT_PHOTO_MAX_SERVER_WAIT:
+            raise TelegramDeliveryThrottled(retry_after)
+    raise AssertionError('unreachable')
+
+
 async def download_report_photo(media, token, card_id, stage, fingerprint):
     import httpx
     import time as photo_clock
@@ -5350,7 +5409,12 @@ async def download_report_photo(media, token, card_id, stage, fingerprint):
     description = ''
     try:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            info = await client.get(f'https://api.telegram.org/bot{token}/getFile', params={'file_id': media})
+            info = await report_photo_telegram_response(lambda: client.build_request('GET',
+                f'https://api.telegram.org/bot{token}/getFile', params={'file_id': media}), client, token)
+            try:
+                await info.aread()
+            finally:
+                await info.aclose()
             upstream_status = info.status_code
             # Telegram's JSON explains invalid file IDs, revoked tokens and limits.
             # Parse error bodies too, before raise_for_status discards that context.
@@ -5378,7 +5442,9 @@ async def download_report_photo(media, token, card_id, stage, fingerprint):
                 raise ValueError(reason)
             phase, reason, upstream_status = 'download_file', 'unknown', None
             chunks, size = [], 0
-            async with client.stream('GET', f'https://api.telegram.org/file/bot{token}/{path}') as response:
+            response = await report_photo_telegram_response(lambda: client.build_request('GET',
+                f'https://api.telegram.org/file/bot{token}/{path}'), client, token)
+            try:
                 upstream_status = response.status_code
                 if not response.is_success:
                     reason = 'download_http_error'
@@ -5389,11 +5455,18 @@ async def download_report_photo(media, token, card_id, stage, fingerprint):
                         reason = 'file_too_large'
                         raise ValueError(reason)
                     chunks.append(chunk)
+            finally:
+                await response.aclose()
             raw = b''.join(chunks)
             if not raw.startswith(b'\xff\xd8\xff'):
                 reason = 'invalid_jpeg'
                 raise ValueError(reason)
             return raw
+    except TelegramDeliveryThrottled as exc:
+        event_id = report_photo_diagnostic(card_id, stage, fingerprint, phase, 'telegram_rate_limited',
+            upstream_status=429, retry_after=exc.seconds)
+        raise HTTPException(429, f'Фото временно недоступно. Повторите через {exc.seconds} сек. Код диагностики: {event_id}',
+                            headers={'Retry-After':str(exc.seconds)}) from None
     except (httpx.HTTPError, ValueError) as exc:
         if isinstance(exc, httpx.TimeoutException): reason = 'telegram_timeout'
         elif isinstance(exc, httpx.RequestError): reason = 'telegram_connection_error'
@@ -8448,7 +8521,7 @@ def cabinet_command_claim(db: Session = Depends(get_db)):
     dispatch_recover_photo_slot_activations(db)
     dispatch_recover_rate_limited_activations(db)
     now = datetime.utcnow()
-    row = db.scalar(select(CabinetCommand).where(or_(CabinetCommand.status == 'queued',
+    row = db.scalar(select(CabinetCommand).where(or_(and_(CabinetCommand.status == 'queued', or_(CabinetCommand.lease_until.is_(None), CabinetCommand.lease_until <= now)),
         and_(CabinetCommand.status == 'running', CabinetCommand.lease_until < now)))
         .order_by(CabinetCommand.created_at).with_for_update(skip_locked=True).limit(1))
     if not row:
@@ -8488,6 +8561,15 @@ def cabinet_command_finish(data: CabinetCommandResult, db: Session = Depends(get
         raise HTTPException(404,'Действие не найдено')
     if row.status not in {'done','error'}:
         result = dict(data.result)
+        wait = result.get('retry_after')
+        if (row.status == 'running' and data.status == 'error' and type(wait) is int and wait > 0
+                and not result.get('delivery_unknown') and json.loads(row.payload or '{}').get('dispatch_activation')):
+            row.status='queued'
+            row.result='{}'
+            row.lease_until=datetime.utcnow()+timedelta(seconds=min(wait,86400))
+            db.commit()
+            return {'ok':True}
+
         intent = json.loads(row.payload)
         if data.status == 'done' and intent.get('action') in {'number', 'edit', 'photo'} and intent.get('values', {}).get('uniform_category') in {'standard', 'vip', 'elite', 'carryout'}:
             key = str(result.get('report_key') or intent.get('report_key') or '')
@@ -11045,9 +11127,10 @@ def _cabinet_action_notices_html(html):
 </style></head>''',1).replace('</body>', r'''<script>
 function cabinetHumanApiError(raw){
  const error=raw instanceof Error?raw:new Error(String(raw||'Не удалось выполнить действие'));
- if(error.humanNotice)return error;
+ if(error.humanNotice||error.photoCooldown)return error;
  const network=!error.status&&(/load failed|failed to fetch|networkerror|network request failed|network connection|fetch failed|aborted/i.test(error.message)||error.name==='AbortError');
  if(network){error.message='🌐 Соединение с сервером прервалось. Проверьте интернет или переключитесь между Wi-Fi и мобильной сетью.';error.isConnectionError=true}
+ else if(error.status===429&&/^Фото временно недоступно/.test(error.message)){error.photoCooldown=true;error.temporary=true}
  else if(error.status>=500||error.status===408||error.status===429){error.message=error.status===429?'⏳ Слишком много запросов. Подождите немного и проверьте результат.':'⚠️ Сервер временно не отвечает. Попробуйте проверить результат чуть позже.';error.temporary=true}
  else if(error.name==='SyntaxError'){error.message='⚠️ Получен неполный ответ сервера. Проверьте результат ещё раз.';error.temporary=true}
  error.humanNotice=true;return error;
@@ -15842,8 +15925,11 @@ async def dispatch_deliver_crew_change(db, key):
 async def dispatch_maintenance(db: Session = Depends(get_db)):
     await private_intake_daily_header(db)
     await private_reservation_sync(db)
+    await private_reconcile_number_headings(db)
     for intake_event in list(db.scalars(select(PrivateIntakeEvent).where(
             PrivateIntakeEvent.payload.contains('"status": "pending"'))).all()):
+        if intake_event.key.startswith(('reservation:', 'private-header:')):
+            continue  # The ordered reservation pass owns these deliveries.
         await private_intake_deliver(db,intake_event)
     # Recover committed notifications if the request ended before delivery started.
     notices=list(db.scalars(select(DispatchDelivery).where(
@@ -17702,6 +17788,12 @@ async def private_intake_deliver(db,event):
         if event_key.startswith('app:') and target['data'].get('chat_id',0)<0 and target['status']=='pending':
             target['status']='skipped';event.payload=json.dumps(saved,ensure_ascii=False);db.commit();continue
         if target['status']!='pending':db.commit();continue
+        if target.get('retry_at', 0) > datetime.now(timezone.utc).timestamp():
+            db.commit()
+            if saved.get('reservation_publication'):
+                break
+            continue
+        target.pop('retry_at',None)
         target['status']='sending';event.payload=json.dumps(saved,ensure_ascii=False);db.commit()
         try:
             result=await free_staff_telegram_call(target['method'],target['data'])
@@ -17709,6 +17801,8 @@ async def private_intake_deliver(db,event):
                 result={'message_id':target['data']['message_id']}
             if not isinstance(result,dict) or not result.get('message_id'):raise ValueError('Нет подтверждения')
             target.update(status='sent',message_id=result['message_id'])
+        except TelegramDeliveryThrottled as exc:
+            target.update(status='pending', retry_at=datetime.now(timezone.utc).timestamp()+exc.seconds+1)
         except Exception:
             target['status']='unknown'
         event=db.get(PrivateIntakeEvent,event_key);db.refresh(event,with_for_update=True)
@@ -26129,8 +26223,16 @@ def private_reservation_body_refs(db, order):
 
 async def private_reservation_sync(db, now=None):
     now=now or datetime.now(MOSCOW)
-    day=now.date()+timedelta(days=1)
-    dispatch_day_lock(db,day)
+    for delta in (0,1):
+        await private_reservation_sync_day(db,now.date()+timedelta(days=delta),create=bool(delta))
+
+
+async def private_reservation_sync_day(db, day, *, create):
+    # This pass creates no orders: a dispatch run should not block retries
+    # or other maintenance. Serialize creation of the durable event by key.
+    if db.get_bind().dialect.name=='postgresql':
+        db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:key))'),{'key':'private-header:'+str(day)})
+    db.expire_all()
     rows=dispatch_rows(db,day)
     mapping=private_intake_chat_numbers(db,day,rows)
     targets=private_intake_targets(db)
@@ -26139,10 +26241,17 @@ async def private_reservation_sync(db, now=None):
         header_key=f'private-header:{day}:{chat}'
         event=db.get(PrivateIntakeEvent,header_key)
         if event is None:
+            if not create:continue
             event=PrivateIntakeEvent(key=header_key,payload=json.dumps({'result':{'ok':True},'deliveries':[
                 {'status':'pending','method':'sendMessage','data':{'chat_id':chat,
                  'text':'<b>'+private_intake_day_heading(day)+'</b>','parse_mode':'HTML'}}]},ensure_ascii=False))
-            db.add(event);db.commit()
+            db.add(event)
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                event=db.get(PrivateIntakeEvent,header_key)
+                if event is None:raise
         outcome=await private_intake_deliver(db,event)
         if not outcome.get('delivery_ok'):continue
         for order in sorted((o for o in rows if o.source=='private'),key=lambda o:mapping[o.id]):
@@ -26152,6 +26261,7 @@ async def private_reservation_sync(db, now=None):
             key=f'reservation:{day}:{order.id}:{chat}'
             event=db.get(PrivateIntakeEvent,key)
             if event is None:
+                if not create:continue
                 # Never duplicate an already published intake order.
                 if (order.status!='draft' or meta.get('source_messages')
                         or any(ref['chat_id']==chat for ref in private_intake_heading_refs(db,order))):continue
@@ -26160,23 +26270,69 @@ async def private_reservation_sync(db, now=None):
                     'reservation_publication':True,'deliveries':[
                     {'role':'reservation_heading','status':'pending','method':'sendMessage','data':{'chat_id':chat,'text':heading,'parse_mode':'HTML'}},
                     {'role':'reservation_body','status':'pending','method':'sendMessage','data':{'chat_id':chat,'text':'Бронь'}}]},ensure_ascii=False))
-                db.add(event);db.commit()
+                db.add(event)
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+                    event=db.get(PrivateIntakeEvent,key)
+                    if event is None:raise
             outcome=await private_intake_deliver(db,event)
             if not outcome.get('delivery_ok'):break
-            # Only the heading changes when numbers/senders change. The body
-            # is owned by the normal append/replace workflow after publication.
-            saved=json.loads(event.payload)
-            heading=f'<b><u>{mapping[order.id]} заказ</u></b>: {escape(order.organization or order.agent_name or "Без агента")} 👇'
-            first=saved['deliveries'][0]
-            if first['data']['text']!=heading:
-                update_key='reservation-heading:'+dispatch_hash([key,heading])[:64]
-                update=db.get(PrivateIntakeEvent,update_key)
-                if update is None:
-                    update=PrivateIntakeEvent(key=update_key,payload=json.dumps({'result':{'ok':True},'deliveries':[
-                        {'status':'pending','method':'editMessageText','data':{'chat_id':chat,'message_id':first['message_id'],'text':heading,'parse_mode':'HTML'}}]},ensure_ascii=False))
-                    db.add(update);db.commit()
-                if (await private_intake_deliver(db,update)).get('delivery_ok'):
-                    first['data']['text']=heading;event.payload=json.dumps(saved,ensure_ascii=False);db.commit()
+
+
+
+async def private_reconcile_number_headings(db, now=None):
+    today = (now or datetime.now(MOSCOW)).date()
+    active = {}
+    for day in (today, today+timedelta(days=1)):
+        rows = [o for o in dispatch_rows(db,day) if o.source=='private']
+        mapping = private_intake_chat_numbers(db,day,rows)
+        for order in rows:
+            name = escape(order.organization or order.agent_name or 'Без агента')
+            active[order.id] = f'<b><u>{mapping[order.id]} заказ</u></b>: {name} 👇'
+    if not active:
+        return
+    latest = {}
+    for event in db.scalars(select(PrivateIntakeEvent).where(PrivateIntakeEvent.payload.contains(' заказ</u></b>:'))):
+        saved = json.loads(event.payload)
+        order_id = saved.get('result',{}).get('id')
+        if order_id not in active:
+            continue
+        for index, delivery in enumerate(saved.get('deliveries',[])):
+            payload=delivery.get('data',{})
+            chat, mid=payload.get('chat_id',0), delivery.get('message_id')
+            if (delivery.get('method')!='sendMessage' or delivery.get('status')!='sent' or chat>=0 or not mid
+                    or not re.match(r'<b><u>\d+ заказ</u></b>:',payload.get('text',''))):
+                continue
+            key=(order_id,chat)
+            if key not in latest or mid>latest[key][0]:
+                latest[key]=(mid,event.key,index,delivery.get('reconciled_text',payload['text']))
+    db.commit()
+    blocked=set()
+    for (order_id, chat), (mid,event_key,index,current) in latest.items():
+        desired=active[order_id]
+        if current==desired or chat in blocked:
+            continue
+        try:
+            result=await free_staff_telegram_call('editMessageText',{
+                'chat_id':chat,'message_id':mid,'text':desired,'parse_mode':'HTML'})
+            if result is not True and (not isinstance(result,dict) or result.get('message_id')!=mid):
+                continue
+        except TelegramDeliveryThrottled:
+            blocked.add(chat)
+            continue
+        except Exception:
+            # Safe to retry a same-ID edit, never send a replacement heading.
+            continue
+        event=db.get(PrivateIntakeEvent,event_key)
+        if event is None:
+            continue
+        db.refresh(event,with_for_update=True)
+        payload=json.loads(event.payload)
+        payload['deliveries'][index]['reconciled_text']=desired
+        event.payload=json.dumps(payload,ensure_ascii=False)
+        db.commit()
 
 
 # These two failures were verified in production logs on 7 Dec: Telegram
@@ -26204,3 +26360,6 @@ def dispatch_recover_rate_limited_activations(db):
         job.payload=json.dumps(intent,ensure_ascii=False)
         job.status='queued';job.result='{}';job.lease_until=None
     db.flush()
+
+
+INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace("const request=api(`/api/owner/order-report-media/${card.id}/${ref.stage}`,{cache:'no-store'}).then(result=>{","const request=(async()=>{\n   const path=`/api/owner/order-report-media/${card.id}/${ref.stage}`;\n   try{return await api(path,{cache:'no-store'})}\n   catch(error){\n    const delay=error.photoCooldown?Number(error.message.match(/через (\\d+) сек/)?.[1]):0;\n    if(!delay||delay>45)throw error;\n    const viewer=document.querySelector('.bc-photo-viewer[open]');\n    await new Promise(resolve=>setTimeout(resolve,(delay+1)*1000));\n    if(viewer&&!viewer.open)throw error;\n    return api(path,{cache:'no-store'});\n   }\n  })().then(result=>{",1)
