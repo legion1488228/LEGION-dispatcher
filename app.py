@@ -23298,7 +23298,7 @@ INLINE_INDEX_HTML = _dispatch_expand_all_free_html(INLINE_INDEX_HTML)
 def dispatch_photo_number_header(db, order, mapping=None):
     if mapping is None:
         mapping, _ = dispatch_slot_layout(db, order.work_date, dispatch_rows(db, order.work_date))
-    return {'number': mapping.get(order.id),
+    return {'number': mapping.get(order.id), 'source': order.source, 'category': order.category,
             'organization': str(order.organization or '').strip() or SOURCE_LABELS.get(order.source, 'Заказ')}
 
 
