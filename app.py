@@ -15840,6 +15840,7 @@ async def dispatch_deliver_crew_change(db, key):
 @app.post('/api/bot/dispatch-board/maintenance', dependencies=[Depends(_bot_key)])
 async def dispatch_maintenance(db: Session = Depends(get_db)):
     await private_intake_daily_header(db)
+    await private_reservation_sync(db)
     for intake_event in list(db.scalars(select(PrivateIntakeEvent).where(
             PrivateIntakeEvent.payload.contains('"status": "pending"'))).all()):
         await private_intake_deliver(db,intake_event)
@@ -17694,6 +17695,7 @@ async def private_intake_deliver(db,event):
     count=len(saved.get('deliveries',[]))
     db.commit()
     for index in range(count):
+        if saved.get('reservation_publication') and any(t.get('status')!='sent' for t in saved['deliveries'][:index]):break
         event=db.get(PrivateIntakeEvent,event_key);db.refresh(event,with_for_update=True)
         saved=json.loads(event.payload);target=saved['deliveries'][index]
         if event_key.startswith('app:') and target['data'].get('chat_id',0)<0 and target['status']=='pending':
@@ -17718,6 +17720,7 @@ async def private_intake_deliver(db,event):
 @app.post('/api/bot/private-intake',dependencies=[Depends(_bot_key)])
 async def private_intake(data:PrivateIntakeInput,db:Session=Depends(get_db)):
     if not dispatch_can_access(db,data.tg_id):raise HTTPException(403,'Только владелец и диспетчеры')
+    await private_reservation_sync(db)
     original_hash=dispatch_hash(data.model_dump(exclude={'expected_revision'} if data.expected_revision is None else set()))
     key=str(data.tg_id)+':'+data.request_key
     # Serialize one operator's retries and current-order changes, then lock the work day.
@@ -17796,6 +17799,12 @@ async def private_intake(data:PrivateIntakeInput,db:Session=Depends(get_db)):
         if not session:session=PrivateIntakeSession(tg_id=data.tg_id);db.add(session)
         session.order_id=order.id
         notice=f'<b><u>{number} заказ</u></b>: {escape(order.organization or order.agent_name or "Без агента")} 👇'
+        refs=private_reservation_body_refs(db,order)
+        if refs:
+            meta=json.loads(db.get(DispatchPlan,order.id).payload)
+            meta['edit_group_messages']=refs
+            db.get(DispatchPlan,order.id).payload=json.dumps(meta,ensure_ascii=False)
+            notice=None
     elif data.action=='finish':
         if session:session.order_id=None
         notice=None
@@ -17853,7 +17862,7 @@ async def private_intake(data:PrivateIntakeInput,db:Session=Depends(get_db)):
             if not refs and any(m.get('text','').strip() for m in meta.get('source_messages',[])):
                 raise HTTPException(409,'Доставка предыдущего текста не подтверждена. Проверьте сообщение в группе.')
             notice=None
-            if not meta.get('private_intake'):
+            if not meta.get('private_intake') and not refs:
                 notice=f'<b><u>{number} заказ</u></b>: {escape(order.organization or order.agent_name or "Без агента")} 👇'
             meta.update(private_intake=True,chat_number=number)
             meta.setdefault('source_messages',[])
@@ -17996,6 +18005,8 @@ def private_intake_heading_refs(db,order):
 
 def private_intake_edit_refs(db,order,meta):
     if meta.get('edit_group_messages'):return meta['edit_group_messages']
+    reservation_refs=private_reservation_body_refs(db,order)
+    if reservation_refs:return reservation_refs
     messages=meta.get('source_messages',[])
     texts={value for m in messages if m.get('text') for value in (m['text'],escape(m['text']),m['text'].strip())}
     texts.add(private_intake_join_text(messages))
@@ -26099,3 +26110,69 @@ def _preserve_report_rotation_zoom_html(html):
     return html[:start]+part+html[end:]
 
 INLINE_INDEX_HTML = _preserve_report_rotation_zoom_html(INLINE_INDEX_HTML)
+
+
+def private_reservation_body_refs(db, order):
+    refs=[]
+    for event in db.scalars(select(PrivateIntakeEvent)):
+        saved=json.loads(event.payload)
+        if saved.get('result',{}).get('id')!=order.id or not saved.get('reservation_publication'):
+            continue
+        for delivery in saved.get('deliveries',[]):
+            if delivery.get('role')!='reservation_body':continue
+            if delivery.get('status')!='sent' or not delivery.get('message_id'):
+                raise HTTPException(409,'Дождитесь публикации брони в группе. Если отправка не подтверждена, проверьте сообщения перед повтором.')
+            refs.append({'chat_id':delivery['data']['chat_id'],'message_id':delivery['message_id']})
+    return refs
+
+
+async def private_reservation_sync(db, now=None):
+    now=now or datetime.now(MOSCOW)
+    day=now.date()+timedelta(days=1)
+    dispatch_day_lock(db,day)
+    rows=dispatch_rows(db,day)
+    mapping=private_intake_chat_numbers(db,day,rows)
+    targets=private_intake_targets(db)
+    # The same durable header is shared with the existing midnight publisher.
+    for chat in targets:
+        header_key=f'private-header:{day}:{chat}'
+        event=db.get(PrivateIntakeEvent,header_key)
+        if event is None:
+            event=PrivateIntakeEvent(key=header_key,payload=json.dumps({'result':{'ok':True},'deliveries':[
+                {'status':'pending','method':'sendMessage','data':{'chat_id':chat,
+                 'text':'<b>'+private_intake_day_heading(day)+'</b>','parse_mode':'HTML'}}]},ensure_ascii=False))
+            db.add(event);db.commit()
+        outcome=await private_intake_deliver(db,event)
+        if not outcome.get('delivery_ok'):continue
+        for order in sorted((o for o in rows if o.source=='private'),key=lambda o:mapping[o.id]):
+            plan=db.get(DispatchPlan,order.id)
+            if not plan:continue
+            meta=json.loads(plan.payload or '{}')
+            key=f'reservation:{day}:{order.id}:{chat}'
+            event=db.get(PrivateIntakeEvent,key)
+            if event is None:
+                # Never duplicate an already published intake order.
+                if (order.status!='draft' or meta.get('source_messages')
+                        or any(ref['chat_id']==chat for ref in private_intake_heading_refs(db,order))):continue
+                heading=f'<b><u>{mapping[order.id]} заказ</u></b>: {escape(order.organization or order.agent_name or "Без агента")} 👇'
+                event=PrivateIntakeEvent(key=key,payload=json.dumps({'result':{'ok':True,'id':order.id},
+                    'reservation_publication':True,'deliveries':[
+                    {'role':'reservation_heading','status':'pending','method':'sendMessage','data':{'chat_id':chat,'text':heading,'parse_mode':'HTML'}},
+                    {'role':'reservation_body','status':'pending','method':'sendMessage','data':{'chat_id':chat,'text':'Бронь'}}]},ensure_ascii=False))
+                db.add(event);db.commit()
+            outcome=await private_intake_deliver(db,event)
+            if not outcome.get('delivery_ok'):break
+            # Only the heading changes when numbers/senders change. The body
+            # is owned by the normal append/replace workflow after publication.
+            saved=json.loads(event.payload)
+            heading=f'<b><u>{mapping[order.id]} заказ</u></b>: {escape(order.organization or order.agent_name or "Без агента")} 👇'
+            first=saved['deliveries'][0]
+            if first['data']['text']!=heading:
+                update_key='reservation-heading:'+dispatch_hash([key,heading])[:64]
+                update=db.get(PrivateIntakeEvent,update_key)
+                if update is None:
+                    update=PrivateIntakeEvent(key=update_key,payload=json.dumps({'result':{'ok':True},'deliveries':[
+                        {'status':'pending','method':'editMessageText','data':{'chat_id':chat,'message_id':first['message_id'],'text':heading,'parse_mode':'HTML'}}]},ensure_ascii=False))
+                    db.add(update);db.commit()
+                if (await private_intake_deliver(db,update)).get('delivery_ok'):
+                    first['data']['text']=heading;event.payload=json.dumps(saved,ensure_ascii=False);db.commit()
