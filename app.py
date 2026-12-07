@@ -8446,6 +8446,7 @@ def cabinet_command_status(request_id: str, db: Session = Depends(get_db), user:
 @app.post('/api/bot/cabinet/claim', dependencies=[Depends(_bot_key)])
 def cabinet_command_claim(db: Session = Depends(get_db)):
     dispatch_recover_photo_slot_activations(db)
+    dispatch_recover_rate_limited_activations(db)
     now = datetime.utcnow()
     row = db.scalar(select(CabinetCommand).where(or_(CabinetCommand.status == 'queued',
         and_(CabinetCommand.status == 'running', CabinetCommand.lease_until < now)))
@@ -26176,3 +26177,30 @@ async def private_reservation_sync(db, now=None):
                     db.add(update);db.commit()
                 if (await private_intake_deliver(db,update)).get('delivery_ok'):
                     first['data']['text']=heading;event.payload=json.dumps(saved,ensure_ascii=False);db.commit()
+
+
+# These two failures were verified in production logs on 7 Dec: Telegram
+# rejected EditMessageText with retry_after=40 and 17 seconds respectively.
+_VERIFIED_RATE_LIMITED_ACTIVATIONS = (
+    '4cf18869ef6952943e2facc6ab5f44aca4597cd35cfc1abacdf39f1ef4b236f4',
+    '36ee08746d30cf5f654e4579a449dbc1311e0ba1d2cc45831ac4b59ebc7cde25',
+)
+
+
+def dispatch_recover_rate_limited_activations(db):
+    for key in _VERIFIED_RATE_LIMITED_ACTIVATIONS:
+        job=db.get(CabinetCommand,key)
+        if not job or job.status!='error':continue
+        intent=json.loads(job.payload or '{}')
+        activation=intent.get('dispatch_activation') or {}
+        if intent.get('rate_limit_recovery_v1') or intent.get('action')!='number':continue
+        order=db.get(Order,activation.get('order_id'))
+        if not order or order.status in {'draft','cancelled'} or order.work_date<datetime.now(MOSCOW).date():continue
+        item=dispatch_order_data(db,order,0)
+        if (item.get('brigadier') or {}).get('tg_id')!=job.tg_id:continue
+        # The existing activation endpoint still validates the revision and
+        # permits already-confirmed crew-only replacements in its normal way.
+        intent.update(retry_edit_only=True,rate_limit_recovery_v1=True)
+        job.payload=json.dumps(intent,ensure_ascii=False)
+        job.status='queued';job.result='{}';job.lease_until=None
+    db.flush()
