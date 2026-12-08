@@ -26403,3 +26403,51 @@ def dispatch_recover_sqlite_row_activations(db):
         job.result = '{}'
         job.lease_until = None
     db.flush()
+
+
+def _clean_report_gallery_html(html):
+    start = html.index('function openControlReportViewer(')
+    end = html.index('\n}', start) + 2
+    part = html[start:end]
+    button = '<button type="button" data-photo-rotate hidden>↻ Повернуть</button>'
+    if part.count(button) != 1:
+        raise RuntimeError('Report gallery rotation button anchor missing')
+    part = part.replace(button, '', 1)
+    a = part.index(" const original=dialog.querySelector('[data-photo-original]'),rotate=")
+    b = part.index(' const updateOriginal=', a)
+    part = part[:a] + " const original=dialog.querySelector('[data-photo-original]');\n" + part[b:]
+    part = part.replace('rotate.hidden=true;', '').replace('rotate.hidden=false;', '')
+    part = part.replace('rawPhotos.set(ref.stage,src);', '')
+    anchor = ' const render=async()=>{'
+    fit = r''' const photoBox=dialog.querySelector('.bc-viewer-photo');
+ const fitPhotoEdges=()=>{
+  const img=area.querySelector('img');
+  const x=img?Math.max(0,(photoBox.clientWidth-img.clientWidth)/2):0;
+  const y=img?Math.max(0,(photoBox.clientHeight-img.clientHeight)/2):0;
+  photoBox.style.setProperty('--photo-edge-x',x+'px');
+  photoBox.style.setProperty('--photo-edge-y',y+'px');
+ };
+ // A new photo, original/autocrop switch, rotation or viewport resize can
+ // change the visible image rectangle. Keep controls on the photograph.
+ const photoEdgesObserver=new ResizeObserver(fitPhotoEdges);
+ photoEdgesObserver.observe(photoBox);
+ area.addEventListener('load',fitPhotoEdges,true);
+ dialog.addEventListener('close',()=>photoEdgesObserver.disconnect(),{once:true});
+'''
+    if part.count(anchor) != 1:
+        raise RuntimeError('Report gallery render anchor missing')
+    part = part.replace(anchor, fit + anchor, 1)
+    part = part.replace('img.src=src;area.replaceChildren(img);',
+                        'img.src=src;area.replaceChildren(img);photoEdgesObserver.observe(img);fitPhotoEdges();', 1)
+    html = html[:start] + part + html[end:]
+    return html.replace('</body>', r'''<style id="report-gallery-clean-edges">
+.bc-photo-viewer .bc-viewer-photo{background:transparent}
+.bc-photo-viewer .bc-viewer-stage img{position:static;inset:auto;width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain;border-radius:14px}
+.bc-photo-viewer .bc-viewer-status{bottom:calc(var(--photo-edge-y,0px) + 7px)}
+.bc-photo-viewer .bc-viewer-photo>button[data-photo-prev]{left:calc(var(--photo-edge-x,0px) + 7px)}
+.bc-photo-viewer .bc-viewer-photo>button[data-photo-next]{right:calc(var(--photo-edge-x,0px) + 7px)}
+.bc-photo-viewer .bc-viewer-photo>button[data-photo-original]{top:calc(var(--photo-edge-y,0px) + 7px);right:calc(var(--photo-edge-x,0px) + 7px)}
+</style></body>''', 1)
+
+
+INLINE_INDEX_HTML = _clean_report_gallery_html(INLINE_INDEX_HTML)
