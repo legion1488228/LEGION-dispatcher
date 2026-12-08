@@ -26451,3 +26451,25 @@ def _clean_report_gallery_html(html):
 
 
 INLINE_INDEX_HTML = _clean_report_gallery_html(INLINE_INDEX_HTML)
+
+
+def _cmu_confirmed_payroll_counts_html(html):
+    start = html.index('function gbuPaidOrderCounts(orders){')
+    end = html.index('\n}', start) + 2
+    part = html[start:end]
+    anchor = ' for(const order of orders||[]){\n'
+    if part.count(anchor) != 1:
+        raise RuntimeError('CMU confirmed payroll count anchor missing')
+    part = part.replace(anchor, anchor + "  if(order.source==='cmu'&&order.confirmed!==true)continue;\n", 1)
+    html = html[:start] + part + html[end:]
+    start = html.index('function cmuPayrollReconciliationCopyText(')
+    end = html.index('\n}', start) + 2
+    part = html[start:end]
+    anchor = 'const result=gbuPaidOrderCounts(data.orders),counts={};'
+    if part.count(anchor) != 1:
+        raise RuntimeError('CMU confirmed reconciliation anchor missing')
+    part = part.replace(anchor, 'const result=gbuPaidOrderCounts((data.orders||[]).filter(order=>order.confirmed===true)),counts={};', 1)
+    return html[:start] + part + html[end:]
+
+
+INLINE_INDEX_HTML = _cmu_confirmed_payroll_counts_html(INLINE_INDEX_HTML)
