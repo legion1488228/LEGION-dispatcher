@@ -8520,6 +8520,7 @@ def cabinet_command_status(request_id: str, db: Session = Depends(get_db), user:
 def cabinet_command_claim(db: Session = Depends(get_db)):
     dispatch_recover_photo_slot_activations(db)
     dispatch_recover_rate_limited_activations(db)
+    dispatch_recover_sqlite_row_activations(db)
     now = datetime.utcnow()
     row = db.scalar(select(CabinetCommand).where(or_(and_(CabinetCommand.status == 'queued', or_(CabinetCommand.lease_until.is_(None), CabinetCommand.lease_until <= now)),
         and_(CabinetCommand.status == 'running', CabinetCommand.lease_until < now)))
@@ -26363,3 +26364,42 @@ def dispatch_recover_rate_limited_activations(db):
 
 
 INLINE_INDEX_HTML = INLINE_INDEX_HTML.replace("const request=api(`/api/owner/order-report-media/${card.id}/${ref.stage}`,{cache:'no-store'}).then(result=>{","const request=(async()=>{\n   const path=`/api/owner/order-report-media/${card.id}/${ref.stage}`;\n   try{return await api(path,{cache:'no-store'})}\n   catch(error){\n    const delay=error.photoCooldown?Number(error.message.match(/через (\\d+) сек/)?.[1]):0;\n    if(!delay||delay>45)throw error;\n    const viewer=document.querySelector('.bc-photo-viewer[open]');\n    await new Promise(resolve=>setTimeout(resolve,(delay+1)*1000));\n    if(viewer&&!viewer.open)throw error;\n    return api(path,{cache:'no-store'});\n   }\n  })().then(result=>{",1)
+
+
+# Runtime logs on 2026-12-08, 20:28–20:33 Moscow prove that these
+# activations stopped at SQLite Row.get in sync_dispatch_photo_slots.
+# Resume only by editing an existing, dispatcher-validated message.
+_VERIFIED_SQLITE_ROW_ACTIVATIONS = ('1c38ce7355d6e40eeb083ddf9d1ac7f0a6082add095f35589f437099457eac0d', '4c9b007f8e261cbdf166bc4f380626ce4f0b938c19e242950deb462363a632c1', '5ccdbf03b5bb1e8aede0f4c0b3a27bdcd583b0cc9502effb2347b18c1b16202e', 'f56fb3c4765389a1e330b4e8802a253116d67fe8b64cd736bdc8daaddffb1db7', '93f1b93608c36513080ee588920eebb95b3b4d5abd99abfe1fa29efd57c06709', '437666a489348fa77498a31938d17ca53565e13cbf578c94638131a4b6e76b90', '9683e2d8094baf2fe1471ddbc4a4c62b1ce55f084e6c7a03b21d4a3e37f33919', '7e9b9eeecc68798bf1651267f37a2fffb8f5b2d0c8042581104522690be590ea', 'e12a1a2d6ba2d69967acfbddc451d8ff7f6367e9084dca118f78cae63b66fd59', '6a4740dfa9127220118886755e40724d12c6668e768dbe6e744c7a549ac7f554', 'cbc76779e051ab5c8d63c7bbd92c312a53e9822aacd9f76c7483338ae601c8bd', 'b03f84720958fef985cf18077b21ce74bb40728e2f7805d790ebb3e8f6faba63', 'f4233a949deb8ec49b5786690c3220f3d1e207f7decf964ab0bc4ae8ff34a790', '783cdea0e3918f3f7a5c76d14918160a87b6663c1846739213c834e569bf6ec4', '0c2f9f5edadd7988be347f7da9ff6703d576986f66dc04849d95e3de0dce1c84')
+
+
+def dispatch_recover_sqlite_row_activations(db):
+    today = datetime.now(MOSCOW).date()
+    for key in _VERIFIED_SQLITE_ROW_ACTIVATIONS:
+        job = db.get(CabinetCommand, key)
+        if not job or job.status != 'error':
+            continue
+        intent = json.loads(job.payload or '{}')
+        previous = json.loads(job.result or '{}')
+        activation = intent.get('dispatch_activation') or {}
+        if (intent.get('sqlite_row_recovery_v1') or intent.get('action') != 'number'
+                or previous.get('delivery_unknown') is not True):
+            continue
+        order = db.get(Order, activation.get('order_id'))
+        if (not order or order.status in {'draft', 'cancelled'}
+                or order.work_date != date(2026, 12, 9) or order.work_date < today):
+            continue
+        item = dispatch_order_data(db, order, 0)
+        if (not item.get('composition_complete')
+                or (item.get('brigadier') or {}).get('tg_id') != job.tg_id
+                or dispatch_receipt_info(db, item).get('status') != 'confirmed'
+                or not dispatch_original_order_delivered(db, order.id, item['work_date'], job.tg_id)):
+            continue
+        # Keep the original revision: activate still checks it (including its
+        # existing allowance for an acknowledged crew-only replacement).
+        intent.update(retry_edit_only=True, sqlite_row_recovery_v1=True,
+                      sqlite_row_recovery_previous_result=previous)
+        job.payload = json.dumps(intent, ensure_ascii=False)
+        job.status = 'queued'
+        job.result = '{}'
+        job.lease_until = None
+    db.flush()
