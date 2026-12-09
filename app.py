@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+import threading
+import time as monotonic_clock
 import json
 import os
 import re
@@ -14,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StrictInt, StrictBool, StrictStr
 from sqlalchemy import and_, func, or_, select, update, inspect as sa_inspect, text
 from sqlalchemy.orm import Session, selectinload
@@ -78,7 +83,7 @@ def _visible_employee():
 app = FastAPI(title="ЛЕГИОН — Диспетчерская", version="1.0.2-crew-history-photo-diagnostics")
 
 
-async def require_app_user(db: Session = Depends(get_db),
+def require_app_user(db: Session = Depends(get_db),
         x_telegram_init_data: str | None = Header(default=None),
         x_dev_telegram_id: str | None = Header(default=None)) -> TelegramUser:
     """Validate Telegram, then allow dispatcher access OR an individual cabinet grant.
@@ -97,20 +102,27 @@ async def require_app_user(db: Session = Depends(get_db),
         raise HTTPException(401, "Откройте приложение заново через Telegram")
     if user.id in HIDDEN_TG_IDS:
         raise HTTPException(403, "Доступ закрыт")
-    if db.get(OwnerManagedBlock, user.id):
-        raise HTTPException(403, 'Аккаунт заблокирован владельцем')
-    grant = db.get(BrigadierCabinetAccess, user.id)
-    if grant and not _is_cabinet_owner(db, user.id) and not _can_use_owner_cabinet(db, user.id):
-        raise HTTPException(403, "Доступ к кабинету отключён")
-    if user.id not in allowed_ids() and not _can_use_owner_cabinet(db, user.id):
-        raise HTTPException(403, "Кабинет не подключён или доступ отключён. Обратитесь к владельцу «ЛЕГИОН»")
+    try:
+        if db.get(OwnerManagedBlock, user.id):
+            raise HTTPException(403, 'Аккаунт заблокирован владельцем')
+        grant = db.get(BrigadierCabinetAccess, user.id)
+        if grant and not _is_cabinet_owner(db, user.id) and not _can_use_owner_cabinet(db, user.id):
+            raise HTTPException(403, "Доступ к кабинету отключён")
+        if user.id not in allowed_ids() and not _can_use_owner_cabinet(db, user.id):
+            raise HTTPException(403, "Кабинет не подключён или доступ отключён. Обратитесь к владельцу «ЛЕГИОН»")
+    finally:
+        db.rollback()  # Read-only authorization must not occupy a connection during route work.
+
     return user
 
 
-async def require_admin(db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)) -> TelegramUser:
-    if not _dispatcher_access(db, user.id):
-        raise HTTPException(403, 'Диспетчерская доступна владельцу и помощникам')
-    return user
+def require_admin(db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)) -> TelegramUser:
+    try:
+        if not _dispatcher_access(db, user.id):
+            raise HTTPException(403, 'Диспетчерская доступна владельцу и помощникам')
+        return user
+    finally:
+        db.rollback()
 
 
 def _require_cash_manager(db, user):
@@ -5482,38 +5494,56 @@ async def download_report_photo(media, token, card_id, stage, fingerprint):
         raise HTTPException(502, f'Не удалось загрузить фото. Попробуйте ещё раз. Код диагностики: {event_id}') from None
 
 
+def order_report_photo_snapshot(db, user_id, card_id, stage):
+    """The database phase ends before decoding or contacting Telegram."""
+    try:
+        if not _dispatcher_access(db, user_id) or cabinet_kind(db, user_id) not in {'owner', 'assistant'}:
+            raise HTTPException(403, 'Фото доступны владельцу и диспетчерам')
+        card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
+            NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
+        if not card or (stage == 2 and card.source not in ('gbu', 'cmu')):
+            raise HTTPException(404, 'Фото не найдено')
+        row = db.get(OrderReportMedia, (f'card:{card.chat_id}:{card.message_id}', stage))
+        if not row:
+            report_photo_diagnostic(card_id, stage, None, 'lookup', 'media_not_synced')
+            raise HTTPException(404, 'Фото ещё не синхронизировано')
+        rotation = db.get(OrderReportRotation, (row.report_key, stage))
+        angle = rotation.angle_tenths if rotation and rotation.fingerprint == row.fingerprint else 0
+        return row.media, row.fingerprint, angle
+    finally:
+        db.rollback()
+
+
+_report_download_slots = asyncio.Semaphore(4)
+
+
 @app.get('/api/owner/order-report-media/{card_id}/{stage}')
 async def read_order_report_media(card_id: int, stage: int,
         db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)):
     if stage not in (1, 2):
         raise HTTPException(422, 'Номер фото должен быть 1 или 2')
-    # Never expose bot credentials, Telegram paths, or public photo URLs.
-    if not _dispatcher_access(db, user.id) or cabinet_kind(db, user.id) not in {'owner', 'assistant'}:
-        raise HTTPException(403, 'Фото доступны владельцу и диспетчерам')
-    card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
-        NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
-    if not card or (stage == 2 and card.source not in ('gbu','cmu')):
-        raise HTTPException(404, 'Фото не найдено')
-    row = db.get(OrderReportMedia, (f'card:{card.chat_id}:{card.message_id}', stage))
-    if not row:
-        report_photo_diagnostic(card_id, stage, None, 'lookup', 'media_not_synced')
-        raise HTTPException(404, 'Фото ещё не синхронизировано')
+    media, fingerprint, angle = await run_in_threadpool(order_report_photo_snapshot, db, user.id, card_id, stage)
     try:
-        raw = _report_media_bytes(row.media)
+        raw = await run_in_threadpool(_report_media_bytes, media)
     except HTTPException:
-        report_photo_diagnostic(card_id, stage, row.fingerprint, 'decode', 'invalid_stored_jpeg')
+        report_photo_diagnostic(card_id, stage, fingerprint, 'decode', 'invalid_stored_jpeg')
         raise
     if raw is None:
         token = os.getenv('BOT_TOKEN', '').strip()
         if not token:
-            report_photo_diagnostic(card_id, stage, row.fingerprint, 'configuration', 'bot_token_missing')
+            report_photo_diagnostic(card_id, stage, fingerprint, 'configuration', 'bot_token_missing')
             raise HTTPException(503, 'Просмотр фото временно недоступен')
-        raw = await download_report_photo(row.media, token, card_id, stage, row.fingerprint)
+        try:
+            await asyncio.wait_for(_report_download_slots.acquire(), timeout=1.5)
+        except asyncio.TimeoutError:
+            raise HTTPException(429, 'Фото загружаются. Повторите через 2 сек.', headers={'Retry-After':'2'}) from None
+        try:
+            raw = await download_report_photo(media, token, card_id, stage, fingerprint)
+        finally:
+            _report_download_slots.release()
     import base64
-    rotation = db.get(OrderReportRotation, (row.report_key, stage))
-    angle = rotation.angle_tenths if rotation and rotation.fingerprint == row.fingerprint else 0
     return JSONResponse({'image': 'data:image/jpeg;base64,' + base64.b64encode(raw).decode(),
-        'fingerprint': row.fingerprint, 'angle_tenths': angle}, headers={'Cache-Control': 'private, no-store'})
+        'fingerprint': fingerprint, 'angle_tenths': angle}, headers={'Cache-Control': 'private, no-store'})
 
 
 class OrderPhotoOverride(Base):
