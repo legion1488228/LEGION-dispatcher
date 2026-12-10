@@ -7474,12 +7474,13 @@ def owner_brigadier_cabinet(work_date: date | None = None, db: Session = Depends
         NumberCardEvent.sent_at >= CABINET_ACTIVE_START_UTC if active_only else True,
         _visible_number_card()).order_by(NumberCardEvent.sent_at, NumberCardEvent.id)).all()
     statuses = number_card_statuses(db, cards)
-    photo_sizes = cabinet_photo_team_sizes(db, cards)
+    specs = cabinet_assigned_specs(db, cards)
     contacts = {row.event_id: bool(row.confirmed) for row in db.scalars(
         select(OrderBrigadeContact).where(OrderBrigadeContact.tg_id == user.id,
             OrderBrigadeContact.event_id.in_([card.id for card in cards])))} if cards else {}
     items = [{"id": card.id, "source": card.source, "surname": card.surname,
-              "photo_team_size": photo_sizes.get(card.id), "order_spec": cabinet_assigned_spec(db, card),
+              "photo_team_size": (specs[card.id] or {}).get('team_size') if card.source in ('gbu', 'cmu') else None,
+              "order_spec": specs[card.id],
               "spec_step_enabled": card.work_date >= BRIGADIER_SPEC_START,
               "work_date": card.work_date.isoformat(),
               "_action_ref": f"{card.chat_id}_{card.message_id}", "report_key": f"card:{card.chat_id}:{card.message_id}",
@@ -9781,6 +9782,38 @@ def cabinet_assigned_spec(db, card):
     meta = cabinet_extra_state(db, card)
     detail = gbu_control_earning_details(db, card.work_date).get(f'card:{card.id}') if card.source in ('gbu', 'cmu') else None
     return control_order_spec(card.source, detail, meta, meta.get('cash'))
+
+
+def cabinet_assigned_specs(db, cards):
+    # This is scoped to one authorized request, not shared across users.
+    # Preserve the single-card rule: never use a dispatch match if ambiguous.
+    by_day = {}
+    for card in cards:
+        by_day.setdefault(card.work_date, {}).setdefault(card.source, set()).add(card.id)
+    matches = {}
+    for day, by_source in by_day.items():
+        for order in dispatch_rows(db, day):
+            wanted = by_source.get(order.source)
+            if not wanted:
+                continue
+            linked = dispatch_match_card(db, order)
+            if linked and linked.id in wanted:
+                matches.setdefault(linked.id, []).append(order)
+    legacy_by_day = {}
+    result = {}
+    for card in cards:
+        orders = matches.get(card.id, ())
+        if len(orders) == 1 and db.get(DispatchPlan, orders[0].id):
+            result[card.id] = {'category': orders[0].category, 'team_size': orders[0].team_size}
+            continue
+        meta = cabinet_extra_state(db, card)
+        detail = None
+        if card.source in ('gbu', 'cmu'):
+            if card.work_date not in legacy_by_day:
+                legacy_by_day[card.work_date] = gbu_control_earning_details(db, card.work_date)
+            detail = legacy_by_day[card.work_date].get(f'card:{card.id}')
+        result[card.id] = control_order_spec(card.source, detail, meta, meta.get('cash'))
+    return result
 
 
 def cabinet_check_assigned_values(db, card, values, required=False):
