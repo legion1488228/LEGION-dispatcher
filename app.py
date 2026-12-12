@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import logging
-import threading
-import time as monotonic_clock
 import json
 import os
 import re
@@ -18,7 +14,6 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
-from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StrictInt, StrictBool, StrictStr
 from sqlalchemy import and_, func, or_, select, update, inspect as sa_inspect, text
 from sqlalchemy.orm import Session, selectinload
@@ -83,7 +78,7 @@ def _visible_employee():
 app = FastAPI(title="ЛЕГИОН — Диспетчерская", version="1.0.2-crew-history-photo-diagnostics")
 
 
-def require_app_user(db: Session = Depends(get_db),
+async def require_app_user(db: Session = Depends(get_db),
         x_telegram_init_data: str | None = Header(default=None),
         x_dev_telegram_id: str | None = Header(default=None)) -> TelegramUser:
     """Validate Telegram, then allow dispatcher access OR an individual cabinet grant.
@@ -102,27 +97,20 @@ def require_app_user(db: Session = Depends(get_db),
         raise HTTPException(401, "Откройте приложение заново через Telegram")
     if user.id in HIDDEN_TG_IDS:
         raise HTTPException(403, "Доступ закрыт")
-    try:
-        if db.get(OwnerManagedBlock, user.id):
-            raise HTTPException(403, 'Аккаунт заблокирован владельцем')
-        grant = db.get(BrigadierCabinetAccess, user.id)
-        if grant and not _is_cabinet_owner(db, user.id) and not _can_use_owner_cabinet(db, user.id):
-            raise HTTPException(403, "Доступ к кабинету отключён")
-        if user.id not in allowed_ids() and not _can_use_owner_cabinet(db, user.id):
-            raise HTTPException(403, "Кабинет не подключён или доступ отключён. Обратитесь к владельцу «ЛЕГИОН»")
-    finally:
-        db.rollback()  # Read-only authorization must not occupy a connection during route work.
-
+    if db.get(OwnerManagedBlock, user.id):
+        raise HTTPException(403, 'Аккаунт заблокирован владельцем')
+    grant = db.get(BrigadierCabinetAccess, user.id)
+    if grant and not _is_cabinet_owner(db, user.id) and not _can_use_owner_cabinet(db, user.id):
+        raise HTTPException(403, "Доступ к кабинету отключён")
+    if user.id not in allowed_ids() and not _can_use_owner_cabinet(db, user.id):
+        raise HTTPException(403, "Кабинет не подключён или доступ отключён. Обратитесь к владельцу «ЛЕГИОН»")
     return user
 
 
-def require_admin(db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)) -> TelegramUser:
-    try:
-        if not _dispatcher_access(db, user.id):
-            raise HTTPException(403, 'Диспетчерская доступна владельцу и помощникам')
-        return user
-    finally:
-        db.rollback()
+async def require_admin(db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)) -> TelegramUser:
+    if not _dispatcher_access(db, user.id):
+        raise HTTPException(403, 'Диспетчерская доступна владельцу и помощникам')
+    return user
 
 
 def _require_cash_manager(db, user):
@@ -5494,56 +5482,38 @@ async def download_report_photo(media, token, card_id, stage, fingerprint):
         raise HTTPException(502, f'Не удалось загрузить фото. Попробуйте ещё раз. Код диагностики: {event_id}') from None
 
 
-def order_report_photo_snapshot(db, user_id, card_id, stage):
-    """The database phase ends before decoding or contacting Telegram."""
-    try:
-        if not _dispatcher_access(db, user_id) or cabinet_kind(db, user_id) not in {'owner', 'assistant'}:
-            raise HTTPException(403, 'Фото доступны владельцу и диспетчерам')
-        card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
-            NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
-        if not card or (stage == 2 and card.source not in ('gbu', 'cmu')):
-            raise HTTPException(404, 'Фото не найдено')
-        row = db.get(OrderReportMedia, (f'card:{card.chat_id}:{card.message_id}', stage))
-        if not row:
-            report_photo_diagnostic(card_id, stage, None, 'lookup', 'media_not_synced')
-            raise HTTPException(404, 'Фото ещё не синхронизировано')
-        rotation = db.get(OrderReportRotation, (row.report_key, stage))
-        angle = rotation.angle_tenths if rotation and rotation.fingerprint == row.fingerprint else 0
-        return row.media, row.fingerprint, angle
-    finally:
-        db.rollback()
-
-
-_report_download_slots = asyncio.Semaphore(4)
-
-
 @app.get('/api/owner/order-report-media/{card_id}/{stage}')
 async def read_order_report_media(card_id: int, stage: int,
         db: Session = Depends(get_db), user: TelegramUser = Depends(require_app_user)):
     if stage not in (1, 2):
         raise HTTPException(422, 'Номер фото должен быть 1 или 2')
-    media, fingerprint, angle = await run_in_threadpool(order_report_photo_snapshot, db, user.id, card_id, stage)
+    # Never expose bot credentials, Telegram paths, or public photo URLs.
+    if not _dispatcher_access(db, user.id) or cabinet_kind(db, user.id) not in {'owner', 'assistant'}:
+        raise HTTPException(403, 'Фото доступны владельцу и диспетчерам')
+    card = db.scalar(select(NumberCardEvent).where(NumberCardEvent.id == card_id,
+        NumberCardEvent.tg_id.notin_(HIDDEN_TG_IDS), _visible_number_card()))
+    if not card or (stage == 2 and card.source not in ('gbu','cmu')):
+        raise HTTPException(404, 'Фото не найдено')
+    row = db.get(OrderReportMedia, (f'card:{card.chat_id}:{card.message_id}', stage))
+    if not row:
+        report_photo_diagnostic(card_id, stage, None, 'lookup', 'media_not_synced')
+        raise HTTPException(404, 'Фото ещё не синхронизировано')
     try:
-        raw = await run_in_threadpool(_report_media_bytes, media)
+        raw = _report_media_bytes(row.media)
     except HTTPException:
-        report_photo_diagnostic(card_id, stage, fingerprint, 'decode', 'invalid_stored_jpeg')
+        report_photo_diagnostic(card_id, stage, row.fingerprint, 'decode', 'invalid_stored_jpeg')
         raise
     if raw is None:
         token = os.getenv('BOT_TOKEN', '').strip()
         if not token:
-            report_photo_diagnostic(card_id, stage, fingerprint, 'configuration', 'bot_token_missing')
+            report_photo_diagnostic(card_id, stage, row.fingerprint, 'configuration', 'bot_token_missing')
             raise HTTPException(503, 'Просмотр фото временно недоступен')
-        try:
-            await asyncio.wait_for(_report_download_slots.acquire(), timeout=1.5)
-        except asyncio.TimeoutError:
-            raise HTTPException(429, 'Фото загружаются. Повторите через 2 сек.', headers={'Retry-After':'2'}) from None
-        try:
-            raw = await download_report_photo(media, token, card_id, stage, fingerprint)
-        finally:
-            _report_download_slots.release()
+        raw = await download_report_photo(row.media, token, card_id, stage, row.fingerprint)
     import base64
+    rotation = db.get(OrderReportRotation, (row.report_key, stage))
+    angle = rotation.angle_tenths if rotation and rotation.fingerprint == row.fingerprint else 0
     return JSONResponse({'image': 'data:image/jpeg;base64,' + base64.b64encode(raw).decode(),
-        'fingerprint': fingerprint, 'angle_tenths': angle}, headers={'Cache-Control': 'private, no-store'})
+        'fingerprint': row.fingerprint, 'angle_tenths': angle}, headers={'Cache-Control': 'private, no-store'})
 
 
 class OrderPhotoOverride(Base):
@@ -7474,13 +7444,12 @@ def owner_brigadier_cabinet(work_date: date | None = None, db: Session = Depends
         NumberCardEvent.sent_at >= CABINET_ACTIVE_START_UTC if active_only else True,
         _visible_number_card()).order_by(NumberCardEvent.sent_at, NumberCardEvent.id)).all()
     statuses = number_card_statuses(db, cards)
-    specs = cabinet_assigned_specs(db, cards)
+    photo_sizes = cabinet_photo_team_sizes(db, cards)
     contacts = {row.event_id: bool(row.confirmed) for row in db.scalars(
         select(OrderBrigadeContact).where(OrderBrigadeContact.tg_id == user.id,
             OrderBrigadeContact.event_id.in_([card.id for card in cards])))} if cards else {}
     items = [{"id": card.id, "source": card.source, "surname": card.surname,
-              "photo_team_size": (specs[card.id] or {}).get('team_size') if card.source in ('gbu', 'cmu') else None,
-              "order_spec": specs[card.id],
+              "photo_team_size": photo_sizes.get(card.id), "order_spec": cabinet_assigned_spec(db, card),
               "spec_step_enabled": card.work_date >= BRIGADIER_SPEC_START,
               "work_date": card.work_date.isoformat(),
               "_action_ref": f"{card.chat_id}_{card.message_id}", "report_key": f"card:{card.chat_id}:{card.message_id}",
@@ -7966,7 +7935,7 @@ async function ownerCabinetAction(key,cardId=null){
   window.addEventListener('online',()=>{if(form.isConnected&&attempted&&body&&!busy)form.requestSubmit()},{once:true});
 }
 function cabinetButton(key,label,icon,card=null,primary=false,disabled=false){
-  return `<button type="button" class="${primary?'cabinet-primary':'cabinet-secondary'}" data-cabinet-action="${key}"${card?` data-cabinet-card="${Number(card.id)}"`:''}${disabled?' disabled':''}>${cabinetIcon(icon)}<span>${esc(label)}</span></button>`;
+  return `<button type="button" class="${primary?'cabinet-primary':'cabinet-secondary'}" data-cabinet-action="${key}"${card?` data-cabinet-card="${Number(card.id)}"`:''}${disabled?' disabled':''}>${key==='tea'?'':cabinetIcon(icon)}<span>${esc(label)}</span></button>`;
 }
 function cabinetOrderTools(card){
   return `<div class="cabinet-order-tools">${cabinetButton('edit','Изменить','edit',card)}<button type="button" class="cabinet-trash" data-cabinet-action="delete" data-cabinet-card="${Number(card.id)}" title="${esc(card.delete_reason||'Удалить заказ')}" aria-label="Удалить заказ ${esc(card.surname)}"${card.can_delete?'':' disabled'}>${cabinetIcon('trash')}</button></div>`;
@@ -8122,8 +8091,8 @@ function ownerCabinetCardsHtml(data){
 function ownerCabinetDetailHtml(c,data){
   data={...data,work_date:c.work_date};
   const photo=cabinetPhotoInfo(c),today=data.work_date===data.today,next=cabinetNextAction(c,data),prepared=(c.prepared??c.composition_closed),privateOrder=c.source==='private';
-  const stage=(key,icon,title,subtitle,done,action)=>`<section class="cabinet-stage ${done?'is-done':action?.key===next?.key?'is-next':''}"><div class="cabinet-stage-head">${cabinetIcon(done?'check':icon)}<div><h3>${title}</h3><p>${esc(subtitle)}</p></div></div>${action?cabinetButton(action.key,action.title,icon,c,action.key===next?.key,!!action.disabled):''}<div data-stage-host="${key}"></div></section>`;
-  return `<button type="button" class="cabinet-back" id="cabinetBack">${cabinetIcon('back')}Мои заказы</button><article class="cabinet-order cabinet-detail"><div class="cabinet-detail-head"><div class="cabinet-order-top"><span class="cabinet-kind">${privateOrder?'Частный':'ГБУ'}</span>${cabinetOrderTools(c)}</div><h2>ум: ${esc(c.surname)}</h2><p>${esc(fmtDate(data.work_date))} · Фото ${esc(c.photo_time||'⏳')}</p>${photo.complete&&c.tea_received?'<p class="cabinet-done">✅ Заказ завершён</p>':''}</div><div data-stage-host="delete"></div><div data-stage-host="edit"></div><div class="cabinet-stages">${stage('number','check','1. Номер в группу','Карточка отправлена',true,null)}${stage('schedule','clock','2. Время фото',c.photo_time||'Укажите плановое время',!!c.photo_time,c.photo_time?null:{key:'schedule',title:'Указать время фото'})}${stage('close','check','3. Отчёт о закрытии',prepared?'Сохранён. Сотрудников назначает диспетчер':'Связь с агентом и время связи с бригадой',prepared,prepared?null:{key:'close',title:'Отчёт о закрытии',disabled:!c.photo_time})}${stage('contact','phone','Связь с бригадой',c.on_contact?'Бригада на связи':`План: ${c.contact_time||'не указан'}`,c.on_contact,c.on_contact?null:{key:'contact',title:'Бригада на связи',disabled:!today})}${privateOrder?stage('cash','wallet','4. Касса',c.cash?`${cabinetMoney(c.cash.commission)} ₽ · Откат ${cabinetMoney(c.cash.kickback)} ₽`:'Заполните перед отправкой фото',!!c.cash,{key:'cash',title:c.work_date>data.today?'Доступно в день заказа':!c.on_contact?'Сначала бригада на связи':c.cash?'Изменить кассу':'Заполнить кассу',disabled:!prepared||!c.on_contact||c.work_date>data.today}):''}${stage('photo','camera',`${privateOrder?5:4}. Фотоотчёт`,`${photo.received} из ${photo.total} · ${c.source==='gbu'?(c.first_received?'✅':'⬜️')+(c.second_received?'✅':'⬜️'):(c.first_received?'✅':'⬜️')}`,photo.complete,photo.complete?null:{key:'photo',title:privateOrder&&!c.cash?'Фото — после кассы':today?(c.source==='gbu'&&c.first_received?'Отправить второе фото':'Отправить фото'):'Доступно в день заказа',disabled:!prepared||!today||(privateOrder&&!c.cash)})}${stage('tea','tea',`${privateOrder?6:5}. Итоговый отчёт`,c.tea_received?`Заказ завершён ✅ · Чай ${cabinetMoney(c.tea_amount)} ₽`:'Откроется после всех фото',photo.complete&&c.tea_received,{key:'tea',title:c.tea_received?'Изменить отчёт':'Завершить заказ',disabled:!prepared||!photo.complete||data.work_date>data.today})}</div></article>`;
+  const stage=(key,icon,title,subtitle,done,action)=>`<section class="cabinet-stage ${done?'is-done':action?.key===next?.key?'is-next':''}"><div class="cabinet-stage-head">${done||key!=='tea'?cabinetIcon(done?'check':icon):''}<div><h3>${title}</h3><p>${esc(subtitle)}</p></div></div>${action?cabinetButton(action.key,action.title,icon,c,action.key===next?.key,!!action.disabled):''}<div data-stage-host="${key}"></div></section>`;
+  return `<button type="button" class="cabinet-back" id="cabinetBack">${cabinetIcon('back')}Мои заказы</button><article class="cabinet-order cabinet-detail"><div class="cabinet-detail-head"><div class="cabinet-order-top"><span class="cabinet-kind">${privateOrder?'Частный':'ГБУ'}</span>${cabinetOrderTools(c)}</div><h2>ум: ${esc(c.surname)}</h2><p>${esc(fmtDate(data.work_date))} · Фото ${esc(c.photo_time||'⏳')}</p>${photo.complete&&c.tea_received?'<p class="cabinet-done">✅ Заказ завершён</p>':''}</div><div data-stage-host="delete"></div><div data-stage-host="edit"></div><div class="cabinet-stages">${stage('number','check','1. Номер в группу','Карточка отправлена',true,null)}${stage('schedule','clock','2. Время фото',c.photo_time||'Укажите плановое время',!!c.photo_time,c.photo_time?null:{key:'schedule',title:'Указать время фото'})}${stage('close','check','3. Отчёт о закрытии',prepared?'Сохранён. Сотрудников назначает диспетчер':'Связь с агентом и время связи с бригадой',prepared,prepared?null:{key:'close',title:'Отчёт о закрытии',disabled:!c.photo_time})}${stage('contact','phone','Связь с бригадой',c.on_contact?'Бригада на связи':`План: ${c.contact_time||'не указан'}`,c.on_contact,c.on_contact?null:{key:'contact',title:'Бригада на связи',disabled:!today})}${privateOrder?stage('cash','wallet','4. Касса',c.cash?`${cabinetMoney(c.cash.commission)} ₽ · Откат ${cabinetMoney(c.cash.kickback)} ₽`:'Заполните перед отправкой фото',!!c.cash,{key:'cash',title:c.work_date>data.today?'Доступно в день заказа':!c.on_contact?'Сначала бригада на связи':c.cash?'Изменить кассу':'Заполнить кассу',disabled:!prepared||!c.on_contact||c.work_date>data.today}):''}${stage('photo','camera',`${privateOrder?5:4}. Фотоотчёт`,`${photo.received} из ${photo.total} · ${c.source==='gbu'?(c.first_received?'✅':'⬜️')+(c.second_received?'✅':'⬜️'):(c.first_received?'✅':'⬜️')}`,photo.complete,photo.complete?null:{key:'photo',title:privateOrder&&!c.cash?'Фото — после кассы':today?(c.source==='gbu'&&c.first_received?'Отправить второе фото':'Отправить фото'):'Доступно в день заказа',disabled:!prepared||!today||(privateOrder&&!c.cash)})}${stage('tea','tea',`${privateOrder?6:5}. Итоговый отчёт`,c.tea_received?`Заказ завершён ✅ · Чай ${cabinetMoney(c.tea_amount)} ₽`:'',photo.complete&&c.tea_received,{key:'tea',title:c.tea_received?'Изменить отчёт':'Завершить заказ',disabled:!prepared||!photo.complete||data.work_date>data.today})}</div></article>`;
 }
 function renderOwnerCabinet(data){
   const root=qs('#ownerCabinetContent'),day=data.work_date,uid=state.bootstrap?.user?.id;
@@ -9782,38 +9751,6 @@ def cabinet_assigned_spec(db, card):
     meta = cabinet_extra_state(db, card)
     detail = gbu_control_earning_details(db, card.work_date).get(f'card:{card.id}') if card.source in ('gbu', 'cmu') else None
     return control_order_spec(card.source, detail, meta, meta.get('cash'))
-
-
-def cabinet_assigned_specs(db, cards):
-    # This is scoped to one authorized request, not shared across users.
-    # Preserve the single-card rule: never use a dispatch match if ambiguous.
-    by_day = {}
-    for card in cards:
-        by_day.setdefault(card.work_date, {}).setdefault(card.source, set()).add(card.id)
-    matches = {}
-    for day, by_source in by_day.items():
-        for order in dispatch_rows(db, day):
-            wanted = by_source.get(order.source)
-            if not wanted:
-                continue
-            linked = dispatch_match_card(db, order)
-            if linked and linked.id in wanted:
-                matches.setdefault(linked.id, []).append(order)
-    legacy_by_day = {}
-    result = {}
-    for card in cards:
-        orders = matches.get(card.id, ())
-        if len(orders) == 1 and db.get(DispatchPlan, orders[0].id):
-            result[card.id] = {'category': orders[0].category, 'team_size': orders[0].team_size}
-            continue
-        meta = cabinet_extra_state(db, card)
-        detail = None
-        if card.source in ('gbu', 'cmu'):
-            if card.work_date not in legacy_by_day:
-                legacy_by_day[card.work_date] = gbu_control_earning_details(db, card.work_date)
-            detail = legacy_by_day[card.work_date].get(f'card:{card.id}')
-        result[card.id] = control_order_spec(card.source, detail, meta, meta.get('cash'))
-    return result
 
 
 def cabinet_check_assigned_values(db, card, values, required=False):
@@ -26536,3 +26473,139 @@ def _cmu_confirmed_payroll_counts_html(html):
 
 
 INLINE_INDEX_HTML = _cmu_confirmed_payroll_counts_html(INLINE_INDEX_HTML)
+
+
+
+def dispatch_cashier_display_periods(day):
+    # Inverse of the existing allocator's salary -> cash period mapping.
+    if day.day <= 15:
+        previous = day.replace(day=1) - timedelta(days=1)
+        month, half = previous.strftime('%Y-%m'), 2
+    else:
+        month, half = day.strftime('%Y-%m'), 1
+    return gbu_allocation_periods(month, half)
+
+
+def dispatch_cashier_reconciliation_complete(people, marks, automatic):
+    def checked(person):
+        uid = int(person.tg_id)
+        mark = marks.get(uid)
+        return bool((mark is None or mark.checked) and
+                    (uid in automatic or (mark is not None and mark.checked and mark.source == 'auto')))
+    count = sum(checked(person) for person in people)
+    return bool(people) and count == len(people), count
+
+
+def dispatch_cashier_display_rows(people, marks, automatic, ledger, payroll, periods, staff=None):
+    complete, _ = dispatch_cashier_reconciliation_complete(people, marks, automatic)
+    if not complete:
+        return []  # Never send any amounts to the browser before everyone reconciled.
+    cash = defaultdict(int)
+    for row in ledger:
+        cash[int(row.brigadier_tg_id)] += int(row.commission_rub or 0) + int(row.kickback_rub or 0)
+    salary = {}
+    for person in payroll.get('employees', []):
+        salary[person['id']] = sum(int(order['amount']) for order in person['orders']
+            if periods['salary_start'] <= order['date'] <= periods['salary_end'])
+    cashier_by_id = {person.id: person for person in people}
+    items = []
+    for person in staff if staff is not None else [{'id': p.id} for p in people]:
+        pid = person['id']
+        cashier = cashier_by_id.get(pid)
+        item = {'employee_id': pid, 'checked': True, 'is_cashier': cashier is not None,
+                'salary': salary.get(pid, 0)}
+        if cashier is not None:
+            item['cash'] = cash[int(cashier.tg_id)]
+        items.append(item)
+    return items
+
+
+@app.get('/api/dispatch-board/orders/{order_id}/cashier-finances')
+def dispatch_cashier_finances(order_id: int, db: Session = Depends(get_db),
+                             user: TelegramUser = Depends(require_app_user)):
+    dispatch_guard(db, user)
+    _require_gbu_payroll_owner(db, user)
+    order = db.get(Order, order_id)
+    if not order:
+        raise HTTPException(404, 'Заказ не найден')
+    periods = dispatch_cashier_display_periods(order.work_date)
+    start = date.fromisoformat(periods['cash_start'])
+    end = date.fromisoformat(periods['cash_end'])
+    people = [person for person in db.scalars(select(Employee).where(
+        Employee.active.is_(True), Employee.group_code == 'brigadier',
+        Employee.is_cashier.is_(True), _visible_employee()))
+        if person.tg_id and not _cashier_excluded(db, person)]
+    uids = {int(person.tg_id) for person in people}
+    marks = {mark.tg_id: mark for mark in db.scalars(select(CashPeriodReconciliation).where(
+        CashPeriodReconciliation.period_start == start, CashPeriodReconciliation.tg_id.in_(uids)))} if uids else {}
+    automatic = set()
+    if uids:
+        for command in db.scalars(select(CabinetCommand).where(
+            CabinetCommand.tg_id.in_(uids), CabinetCommand.status == 'done',
+            CabinetCommand.payload.contains('cash_summary'),
+            CabinetCommand.payload.contains(periods['cash_month']))):
+            intent = json.loads(command.payload or '{}')
+            values = intent.get('values') or {}
+            if (intent.get('action') == 'cash_summary' and values.get('month') == periods['cash_month']
+                    and values.get('half') == periods['cash_half']):
+                automatic.add(int(command.tg_id))
+    complete, checked_count = dispatch_cashier_reconciliation_complete(people, marks, automatic)
+    payroll = combined_payroll_data(periods['salary_start'][:7], db, user) if complete else {'employees': []}
+    ledger = _all_cash_rows(db, start, end) if complete else []
+    # The same ready/assigned pool as the crew picker, including staff without Telegram.
+    staff = dispatch_people(order_id, db, user)['items'] if complete else []
+    items = dispatch_cashier_display_rows(people, marks, automatic, ledger, payroll, periods, staff)
+    return JSONResponse({'items': items, 'periods': periods, 'all_reconciled': complete,
+                         'checked_count': checked_count, 'cashier_count': len(people)},
+                        headers={'Cache-Control': 'private, no-store'})
+
+
+def _dispatch_cashier_finances_html(html):
+    start = html.index('async function openDispatchCrew(')
+    end = html.index('\n}', start) + 2
+    part = html[start:end]
+    anchor = '</small></span><input type="${isLeader?'
+    if part.count(anchor) != 1:
+        raise RuntimeError('Cashier crew card anchor missing')
+    part = part.replace(anchor, '</small>${dispatchCashierMoneyHtml(p,isLeader)}</span><input type="${isLeader?', 1)
+    anchor = ' }draw();'
+    if part.count(anchor) != 1:
+        raise RuntimeError('Cashier crew initial draw anchor missing')
+    part = part.replace(anchor, anchor + r'''
+ if(state.bootstrap?.is_owner===true){
+  // Fetch separately: choosing a crew never waits on the financial report.
+  const loadCashierFigures=()=>{if(!live())return;return api('/api/dispatch-board/orders/'+order.id+'/cashier-finances',{cache:'no-store'}).then(finances=>{
+   if(!live())return;
+   const byId=new Map(finances.items.map(item=>[Number(item.employee_id),item]));
+   people.forEach(person=>{person.cashier_finances=byId.get(Number(person.id));person.cashier_periods=finances.periods});
+   const search=qs('[data-plan-find]',root),query=search?.value||'',focused=document.activeElement===search;
+   const scroll=qs('.dispatch-crew-scroll',root)||qs('.dispatch-crew-list',root)||root;
+   const top=scroll.scrollTop,dialogTop=qs('#modal')?.scrollTop||0;
+   draw();
+   const current=qs('[data-plan-find]',root);
+   if(current){current.value=query;current.dispatchEvent(new Event('input',{bubbles:true}));if(focused)current.focus({preventScroll:true})}
+   const restored=qs('.dispatch-crew-scroll',root)||qs('.dispatch-crew-list',root)||root;
+   restored.scrollTop=top;const modal=qs('#modal');if(modal)modal.scrollTop=dialogTop;
+   if(!finances.all_reconciled)setTimeout(loadCashierFigures,15000);
+  }).catch(error=>{if(live()){console.warn('Cashier figures unavailable:',error.message);setTimeout(loadCashierFigures,15000)}})};
+  loadCashierFigures();
+ }
+''', 1)
+    html = html[:start] + part + html[end:]
+    return html.replace('</body>', r'''<style id="dispatch-cashier-finances-style">
+.dispatch-choice .dispatch-employee-salary{display:block;margin-top:5px;font-size:11px;line-height:1.3;font-weight:650}
+
+.dispatch-choice .dispatch-cashier-money{display:grid;gap:2px;margin-top:6px;padding:5px 6px;border-radius:7px;background:rgba(151,117,51,.08);font-size:11px;line-height:1.3;font-weight:600;white-space:normal}
+.dispatch-choice .dispatch-cashier-money small{font-size:9px!important;line-height:1.2;color:var(--muted);font-weight:400}
+.dispatch-choice .dispatch-cashier-pending{display:block;margin-top:6px;font-size:10px;color:var(--muted)}
+</style><script>
+function dispatchCashierMoneyHtml(person,isLeader=false){
+ const value=person.cashier_finances;if(!value?.checked)return '';
+ const periods=person.cashier_periods||{},label='ЗП ГБУ + ЦМУ: '+(periods.salary_start||'')+' — '+(periods.salary_end||'');
+ if(!isLeader||!value.is_cashier)return `<span class="dispatch-employee-salary" title="${esc(label)}">ЗП: ${cabinetMoney(value.salary)} ₽</span>`;
+ return `<span class="dispatch-cashier-money" title="${esc(label+'; Касса: '+(periods.cash_start||'')+' — '+(periods.cash_end||''))}"><span>Касса: ${cabinetMoney(value.cash)} ₽</span><span>ЗП: ${cabinetMoney(value.salary)} ₽</span></span>`;
+}
+</script></body>''', 1)
+
+
+INLINE_INDEX_HTML = _dispatch_cashier_finances_html(INLINE_INDEX_HTML)
